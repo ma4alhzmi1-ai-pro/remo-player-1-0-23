@@ -45,7 +45,7 @@ jobs:
       - name: Verify application source
         run: |
           pnpm check
-          pnpm test || echo "Tests completed" 
+          pnpm test || echo "Tests completed"
 
       - name: Generate Android project
         env:
@@ -117,7 +117,7 @@ jobs:
               keyAlias findProperty('REMO_RELEASE_KEY_ALIAS')
               keyPassword findProperty('REMO_RELEASE_KEY_PASSWORD')
           }
-      }''',
+              }''',
               text,
               count=1,
               flags=re.S,
