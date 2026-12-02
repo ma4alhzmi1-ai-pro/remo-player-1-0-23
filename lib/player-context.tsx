@@ -88,6 +88,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const remoteQueueActionRef = useRef<(action: "next" | "previous") => void>(() => undefined);
   const queueTransitionInFlightRef = useRef(false);
   const isAutoAdvancingRef = useRef(false);
+  const playRequestSerialRef = useRef(0);
   const currentItemRef = useRef<MediaItem | null>(null);
   const lastSnapshotSecondRef = useRef(0);
 
@@ -192,6 +193,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const playItem = useCallback(async (item: MediaItem, sourceQueue?: MediaItem[]) => {
+    const requestSerial = ++playRequestSerialRef.current;
     const queue = buildPlaybackQueue(item, sourceQueue, items);
     setPlaybackQueue(queue);
     if (item.mediaType === "video") {
@@ -202,6 +204,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         // خيار المستخدم يقرر الإيقاف عند انتقال التطبيق للخلفية، لكن جلسة
         // الصوت نفسها يجب أن تبقى مهيأة حتى لا يوقف Android المشغل قسراً.
         await prepareAudioSession(true);
+        if (requestSerial !== playRequestSerialRef.current) return;
         currentItemRef.current = item;
         setCurrentItem(item);
         setCurrentTime(0);
@@ -217,6 +220,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       releaseVideoPlayer();
       setMiniPlayerVisible(false);
       await prepareAudioSession(audioSession.allowBackgroundPlayback);
+      if (requestSerial !== playRequestSerialRef.current) return;
       let player = playerRef.current;
       if (!player) {
         player = createAudioPlayer({ uri: item.uri }, { updateInterval: 100, keepAudioSessionActive: true });
@@ -225,6 +229,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       } else {
         player.replace({ uri: item.uri });
       }
+      if (requestSerial !== playRequestSerialRef.current) return;
       // لا تُفعّل هذه الجلسة للفيديو. وجودها للموسيقى فقط هو ما يبقي الصوت
       // عاملاً في الخلفية ويعرض بيانات المسار في شاشة القفل عند الخروج من التطبيق.
       if (audioSession.enableLockScreenControls) {
@@ -235,6 +240,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       // إعادة تشغيل المسار تبدأ من الصفر عند اختيار الملف من جديد.
       const resumeAt = 0;
       await player.seekTo(0);
+      if (requestSerial !== playRequestSerialRef.current) return;
       currentItemRef.current = item;
       setCurrentItem(item);
       lastSnapshotSecondRef.current = resumeAt;

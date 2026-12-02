@@ -1,7 +1,7 @@
 import MaterialIcons from "@expo/vector-icons/MaterialIcons";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import * as Sharing from "expo-sharing";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Alert, BackHandler, FlatList, Image, Modal, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 
 import { Artwork, colors, EmptyState, formatDuration, MediaRow, ActivePlayingBadge } from "@/components/remo-ui";
@@ -28,6 +28,7 @@ export default function VideoScreen() {
   const { folderPath } = useLocalSearchParams<{ folderPath?: string }>();
   const { items, playlists, importFiles, isRefreshing, refreshDeviceLibrary, addItemToPlaylist, createPlaylist, deleteMediaItems, secureItemIds, hideSecureFolder } = useLibrary();
   const { playItem, currentItem, isPlaying } = usePlayer();
+  const openRequestRef = useRef(0);
   const [view, setView] = useState<VideoView>("grid");
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<MediaSort>("recent");
@@ -64,7 +65,9 @@ export default function VideoScreen() {
     setSelectedFolder(folder);
   }, [folderPath, folders]);
   const openVideo = async (item: MediaItem, source = matchingVideos, originFolderPath?: string) => {
+    const request = ++openRequestRef.current;
     await playItem(item, source);
+    if (request !== openRequestRef.current) return;
     const route = originFolderPath ? `/player/video?folderPath=${encodeURIComponent(originFolderPath)}` : "/player/video";
     router.push(route as never);
   };

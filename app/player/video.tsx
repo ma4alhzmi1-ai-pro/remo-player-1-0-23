@@ -107,6 +107,8 @@ export default function VideoPlayerScreen() {
   const brightnessGestureActiveRef = useRef(false);
   const gestureMovedRef = useRef(false);
   const lockedGestureModeRef = useRef<"seek" | "volume" | "brightness" | null>(null);
+  const seekGestureStartRef = useRef(0);
+  const lastSeekGestureUpdateRef = useRef(0);
   const brightnessWriteSerialRef = useRef(0);
   const systemBrightnessPermittedRef = useRef(false);
   const brightnessPermPromptedRef = useRef(false);
@@ -1085,6 +1087,8 @@ export default function VideoPlayerScreen() {
       gestureMovedRef.current = false;
       lockedGestureModeRef.current = null;
       touchStartX.current = event.nativeEvent.locationX;
+      seekGestureStartRef.current = playbackTime;
+      lastSeekGestureUpdateRef.current = 0;
       brightnessStartRef.current = localBrightnessRef.current;
       volumeStartRef.current = volumeRef.current;
       void getSystemMusicVolume().then((systemVolume) => {
@@ -1141,7 +1145,6 @@ export default function VideoPlayerScreen() {
           volumeRef.current = nextVolume;
           setVolume(nextVolume);
           setVolumeHud(true);
-          try { (player as any).setVolumeBoost?.(Math.max(0, nextVolume - 1.0)); } catch (_) {}
           const now = Date.now();
           if (now - lastVolumeUpdateRef.current >= 65) {
             lastVolumeUpdateRef.current = now;
@@ -1157,6 +1160,21 @@ export default function VideoPlayerScreen() {
               setVolume(systemVolume);
               logPlayerDiagnostic({ event: "system-volume-write", details: { requested: nextVolume.toFixed(3), applied: systemVolume.toFixed(3), verified: true } });
             });
+          }
+        }
+      }
+      if (activeMode === "seek" && action?.type === "seek") {
+        const now = Date.now();
+        if (now - lastSeekGestureUpdateRef.current >= 24) {
+          lastSeekGestureUpdateRef.current = now;
+          const target = resolveSafeVideoSeek(seekGestureStartRef.current, playbackDuration, action.seconds);
+          if (target !== null) {
+            if (usingCompatibilityEngine) {
+              void vlcViewRef.current?.seek(target * 1000, "time");
+              setVlcTime(target);
+            } else {
+              player.currentTime = target;
+            }
           }
         }
       }
@@ -1178,7 +1196,6 @@ export default function VideoPlayerScreen() {
       }
       if (activeMode === "volume") {
         const finalVolume = volumeRef.current;
-        try { (player as any).setVolumeBoost?.(Math.max(0, finalVolume - 1.0)); } catch (_) {}
         const request = ++volumeWriteSerialRef.current;
         void setSystemMusicVolume(finalVolume, true).then((systemVolume) => {
           if (request !== volumeWriteSerialRef.current || systemVolume === null) return;
@@ -1239,7 +1256,7 @@ export default function VideoPlayerScreen() {
       lockedGestureModeRef.current = null;
       restoreTemporarySpeed();
     },
-  }), [controlsLocked, mediaSurfaceHeight, player, restoreTemporarySpeed, safeSeekBy, scheduleTemporarySpeed, toggleControls, videoSettings.doubleTapSeekEnabled, videoSettings.progressDragDirection, videoSettings.seekInterval, width]);
+  }), [controlsLocked, mediaSurfaceHeight, playbackDuration, playbackTime, player, restoreTemporarySpeed, safeSeekBy, scheduleTemporarySpeed, toggleControls, usingCompatibilityEngine, videoSettings.doubleTapSeekEnabled, videoSettings.progressDragDirection, videoSettings.seekInterval, width]);
   const progressResponder = useMemo(
     () =>
       PanResponder.create({

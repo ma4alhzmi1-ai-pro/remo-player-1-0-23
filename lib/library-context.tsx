@@ -128,6 +128,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   const [hideSecureFolder, setHideSecureFolderState] = useState(true);
   const [hasSecurePin, setHasSecurePin] = useState(false);
   const refreshInFlightRef = useRef<Promise<boolean> | null>(null);
+  const refreshGenerationRef = useRef(0);
 
   useEffect(() => {
     const hydrate = async () => {
@@ -167,6 +168,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
 
   const refreshDeviceLibrary = useCallback(async () => {
     if (refreshInFlightRef.current) return refreshInFlightRef.current;
+    const generation = ++refreshGenerationRef.current;
     const task = (async () => {
       const MediaLibrary = getMediaLibrary();
       if (!MediaLibrary) return false;
@@ -199,11 +201,11 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         getAllAssets(MediaLibrary.MediaType.video),
       ]);
 
-      const asMediaItem = async (asset: (typeof audioAssets)[number]): Promise<MediaItem> => {
+      const asMediaItem = async (asset: (typeof audioAssets)[number], enrich = true): Promise<MediaItem> => {
         const parsed = parseArtistAndTitle(asset.filename);
         const isVideo = asset.mediaType === "video";
         let uri = asset.uri;
-        try {
+        if (enrich) try {
           const info = await MediaLibrary.getAssetInfoAsync(asset);
           uri = info.localUri ?? asset.uri;
         } catch {
@@ -218,17 +220,24 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
           duration: Math.max(0, asset.duration ?? 0),
           mediaType: isVideo ? "video" : "audio",
           addedAt: asset.modificationTime || asset.creationTime || Date.now(),
-          thumbnailUri: isVideo
+          thumbnailUri: !enrich ? undefined : isVideo
             ? await createVideoThumbnail(uri, asset.duration ?? 0)
             : await resolveAudioThumbnail(asset.id, uri),
         };
       };
 
-        const scanned = await mapWithConcurrency([...audioAssets, ...videoAssets], asMediaItem);
-        // Device assets are authoritative. Replace the old device subset so deleted
-        // and moved files disappear from the old location immediately. Imported
-        // files remain because they are app-owned, not part of the device scan.
-        setItems((current) => mergeMediaItems(current.filter((item) => !item.id.startsWith("device:")), scanned));
+        const allAssets = [...audioAssets, ...videoAssets];
+        const immediateItems = await mapWithConcurrency(allAssets, (asset) => asMediaItem(asset, false), 12);
+        // Publish the index before thumbnail and localUri enrichment so a newly
+        // added file is playable immediately instead of waiting on every asset.
+        setItems((current) => mergeMediaItems(current.filter((item) => !item.id.startsWith("device:")), immediateItems));
+        void mapWithConcurrency(allAssets, asMediaItem, 4).then((enriched) => {
+          if (generation !== refreshGenerationRef.current) return;
+          setItems((current) => {
+            const byId = new Map(enriched.map((item) => [item.id, item]));
+            return current.map((item) => byId.has(item.id) ? { ...item, ...byId.get(item.id) } : item);
+          });
+        });
         return true;
       } catch {
         return false;
@@ -254,7 +263,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     const mediaSubscription = MediaLibrary?.addListener?.(() => refreshWhenActive());
     // MediaLibrary has no reliable cross-device file watcher on all Android
     // versions. A light active-app poll catches add/delete/move operations.
-    const interval = setInterval(refreshWhenActive, 8_000);
+    const interval = setInterval(refreshWhenActive, 4_000);
     return () => {
       subscription.remove();
       mediaSubscription?.remove();
