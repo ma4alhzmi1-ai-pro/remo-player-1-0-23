@@ -31,7 +31,7 @@ export type ExtractionProgress = {
   timeMs?: number;
 };
 
-export type ExtractionStrategy = "remux" | "transcode" | "direct" | "libvlc";
+export type ExtractionStrategy = "remux" | "transcode" | "direct";
 
 export type ExtractionResult = {
   success: boolean;

@@ -9,7 +9,6 @@ import * as ScreenOrientation from "expo-screen-orientation";
 import * as Sharing from "expo-sharing";
 import * as VideoThumbnails from "expo-video-thumbnails";
 import { StatusBar } from "expo-status-bar";
-import { LibVlcPlayerView, type LibVlcPlayerViewRef, type MediaInfo as LibVlcMediaInfo, type MediaTracks as LibVlcMediaTracks } from "expo-libvlc-player";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Alert, AppState, BackHandler, Modal, PanResponder, Platform, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from "react-native";
 import { isPictureInPictureSupported, VideoView, type SubtitleTrack } from "expo-video";
@@ -30,7 +29,7 @@ import { resolveVideoProgressSeek } from "@/lib/video-progress";
 import { DEFAULT_VIDEO_SETTINGS, loadVideoSettings, saveVideoSettings, type VideoSettings } from "@/lib/video-settings";
 import { resolveSafeVideoSeek } from "@/lib/video-seek";
 import { shouldPauseVideoForBackground } from "@/lib/video-background-policy";
-import { preferredVideoPlaybackEngine, shouldAdvanceAfterCompatibilityStop, shouldUseLibVlcFallback, type VideoPlaybackEngine } from "@/lib/video-engine";
+import { shouldAttemptFfmpegExtraction } from "@/lib/video-engine";
 import {
   checkExtractedCache,
   extractAndPrepareVideo,
@@ -84,7 +83,6 @@ export default function VideoPlayerScreen() {
   const { folderPath } = useLocalSearchParams<{ folderPath?: string }>();
   const { currentItem, playNext, playPrevious, repeatMode, toggleRepeat, videoPlayer: sharedVideoPlayer, videoBackgroundUri, showMiniPlayer } = usePlayer();
   const viewRef = useRef<any>(null);
-  const vlcViewRef = useRef<LibVlcPlayerViewRef | null>(null);
   const touchStartX = useRef(0);
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const temporarySpeedActiveRef = useRef(false);
@@ -104,9 +102,7 @@ export default function VideoPlayerScreen() {
   const brightnessPermissionRequestedRef = useRef(false);
   const pipActiveOrRequestedRef = useRef(false);
   const titleHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const compatibilityErrorRef = useRef(false);
-  const compatibilityStartedRef = useRef(false);
-  const vlcResumeSeekRef = useRef(0);
+  const seekHudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastSavedSecondRef = useRef(0);
   const [displayMode, setDisplayMode] = useState<DisplayMode>("auto");
   const [isSharing, setIsSharing] = useState(false);
@@ -115,6 +111,7 @@ export default function VideoPlayerScreen() {
   const [speed, setSpeed] = useState(1);
   const [volume, setVolume] = useState(1);
   const [volumeHud, setVolumeHud] = useState(false);
+  const [seekHud, setSeekHud] = useState<{ seconds: number; direction: "forward" | "backward" } | null>(null);
   const [localBrightness, setLocalBrightness] = useState(1);
   const [brightnessHud, setBrightnessHud] = useState(false);
   const [speedHud, setSpeedHud] = useState(false);
@@ -140,12 +137,6 @@ export default function VideoPlayerScreen() {
   const subtitleAppearanceReadyRef = useRef(false);
   const [embeddedSubtitleTracks, setEmbeddedSubtitleTracks] = useState<SubtitleTrack[]>([]);
   const [embeddedSubtitleId, setEmbeddedSubtitleId] = useState<string | null>(null);
-  const [vlcSubtitleTracks, setVlcSubtitleTracks] = useState<LibVlcMediaTracks["subtitle"]>([]);
-  const [vlcSubtitleId, setVlcSubtitleId] = useState<number | undefined>(undefined);
-  const [playbackEngine, setPlaybackEngine] = useState<VideoPlaybackEngine>("media3");
-  const [vlcTime, setVlcTime] = useState(0);
-  const [vlcDuration, setVlcDuration] = useState(0);
-  const [compatibilityAttempt, setCompatibilityAttempt] = useState(0);
   const [subtitlePanelOpen, setSubtitlePanelOpen] = useState(false);
   const [translationOpen, setTranslationOpen] = useState(false);
   const [targetLanguage, setTargetLanguage] = useState<TranslationLanguage>("العربية");
@@ -185,7 +176,6 @@ export default function VideoPlayerScreen() {
   const translateMutation = trpc.media.translateVideo.useMutation();
   const currentVideoUri = currentItem?.mediaType === "video" ? currentItem.uri : null;
   useEffect(() => { void loadVideoSettings().then(setVideoSettings); }, []);
-  const usingCompatibilityEngine = playbackEngine === "libvlc";
   // الإشعار وأزرار شاشة القفل مفعلة افتراضياً مثل إعداد النسخة السابقة؛
   // لا نعيد قراءة قيمة قديمة معطلة حتى لا يتوقف التشغيل فجأة بعد التحديث.
   const [backgroundPlaybackEnabled, setBackgroundPlaybackEnabled] = useState(true);
@@ -235,16 +225,12 @@ export default function VideoPlayerScreen() {
   }, []);
 
   useEffect(() => {
-    if (!usingCompatibilityEngine) {
-      setIsPlaying(player.playing);
-    }
+    setIsPlaying(player.playing);
     const subscription = player.addListener("playingChange", ({ isPlaying: playing }) => {
-      if (!usingCompatibilityEngine) {
-        setIsPlaying(playing);
-      }
+      setIsPlaying(playing);
     });
     return () => subscription.remove();
-  }, [player, usingCompatibilityEngine]);
+  }, [player]);
 
   useEffect(() => {
     const updateSourceAspect = (track = player.videoTrack) => {
@@ -283,22 +269,6 @@ export default function VideoPlayerScreen() {
     return () => { subscription.remove(); };
   }, [player, videoSettings.preferredAudioLanguage]);
 
-    const switchToLibVlc = useCallback(() => {
-    if (usingCompatibilityEngine) return;
-    isSwitchingEngineRef.current = true;
-    try {
-      player.pause();
-      player.replace(null as any);
-    } catch {
-      // ignore
-    }
-    setPlaybackEngine("libvlc");
-    setPlaybackError(null);
-    setTimeout(() => {
-      isSwitchingEngineRef.current = false;
-    }, 1200);
-  }, [player, usingCompatibilityEngine]);
-
   const cancelActiveExtraction = useCallback(() => {
     extractionCanceledRef.current = true;
     setIsExtracting(false);
@@ -309,105 +279,72 @@ export default function VideoPlayerScreen() {
 
   const triggerFfmpegExtraction = useCallback(
     async (targetUri: string, filename?: string) => {
-      if (isExtracting || usingCompatibilityEngine) return;
-      // Prevent redundant extractions or loops on files already converted to mp4
+      if (isExtracting) return;
       if (
         extractionAttemptedUrisRef.current.has(targetUri) ||
         (targetUri.toLowerCase().includes("remo-extracted-") && targetUri.toLowerCase().endsWith(".mp4"))
       ) {
-        switchToLibVlc();
+        setPlaybackError("تعذر تشغيل هذا الملف بعد تجهيز نسخة Media3 المتوافقة. قد يكون الملف تالفاً أو أن الترميز غير مدعوم على الجهاز.");
         return;
       }
       extractionAttemptedUrisRef.current.add(targetUri);
-      if (currentItem?.id) {
-        extractionAttemptedUrisRef.current.add(currentItem.id);
-      }
+      if (currentItem?.id) extractionAttemptedUrisRef.current.add(currentItem.id);
 
       setIsExtracting(true);
       extractionCanceledRef.current = false;
       setPlaybackError(null);
-      try {
-        player.pause();
-      } catch {
-        // ignore
-      }
+      try { player.pause(); } catch { /* ignore */ }
 
       const result = await extractAndPrepareVideo(targetUri, {
         fileName: filename,
         forceTranscode: true,
         signal: {
-          get aborted() {
-            return extractionCanceledRef.current;
-          },
-          set aborted(val: boolean) {
-            extractionCanceledRef.current = val;
-          },
+          get aborted() { return extractionCanceledRef.current; },
+          set aborted(val: boolean) { extractionCanceledRef.current = val; },
         },
-        onProgress: (p) => {
-          setExtractionProgress(p);
-        },
+        onProgress: (p) => setExtractionProgress(p),
       });
 
       setIsExtracting(false);
       if (extractionCanceledRef.current) return;
+      if (!result.success || !result.outputUri) {
+        setPlaybackError("تعذر تجهيز هذا الفيديو لمحرك Media3. قد يكون الملف تالفاً أو أن ترميزه غير مدعوم.");
+        return;
+      }
 
-      if (result.success && result.outputUri) {
-        setResolvedVideoUri(result.outputUri);
-        extractionAttemptedUrisRef.current.add(result.outputUri);
-        setPlaybackError(null);
-        try {
-          if (typeof player.replaceAsync === "function") {
-            await player.replaceAsync({ uri: result.outputUri });
-          } else {
-            player.replace({ uri: result.outputUri });
-          }
-          player.play();
-          setIsPlaying(true);
-        } catch {
-          switchToLibVlc();
-        }
-      } else {
-        switchToLibVlc();
+      setResolvedVideoUri(result.outputUri);
+      extractionAttemptedUrisRef.current.add(result.outputUri);
+      setPlaybackError(null);
+      try {
+        if (typeof player.replaceAsync === "function") await player.replaceAsync({ uri: result.outputUri });
+        else player.replace({ uri: result.outputUri });
+        player.play();
+        setIsPlaying(true);
+      } catch {
+        setPlaybackError("تم تجهيز الفيديو، لكن تعذر تشغيله عبر Media3 على هذا الجهاز.");
       }
     },
-    [isExtracting, usingCompatibilityEngine, player, switchToLibVlc, currentItem?.id]
+    [isExtracting, player, currentItem?.id],
   );
 
   useEffect(() => {
     const subscription = player.addListener("statusChange", ({ status, error }) => {
       if (status === "error") {
         const errorMessage = typeof error === "string" ? error : error?.message;
-        if (!usingCompatibilityEngine) {
-          const effectiveUri = resolvedVideoUri || currentVideoUri;
-          const isAlreadyExtracted = Boolean(
-            effectiveUri &&
-              (effectiveUri.includes("remo-extracted-") ||
-                extractionAttemptedUrisRef.current.has(effectiveUri))
-          );
-
-          if (isAlreadyExtracted) {
-            switchToLibVlc();
-            return;
-          }
-
-          if (
-            isExoPlayerSourceError(errorMessage) ||
-            isLegacyExtractionFormat(currentVideoUri || currentItem?.title)
-          ) {
-            void triggerFfmpegExtraction(effectiveUri || currentVideoUri!, currentItem?.title);
-            return;
-          }
-          if (shouldUseLibVlcFallback(errorMessage)) {
-            switchToLibVlc();
-            return;
-          }
+        const effectiveUri = resolvedVideoUri || currentVideoUri;
+        const isAlreadyExtracted = Boolean(
+          effectiveUri && (effectiveUri.includes("remo-extracted-") || extractionAttemptedUrisRef.current.has(effectiveUri)),
+        );
+        if (!isAlreadyExtracted && shouldAttemptFfmpegExtraction(currentVideoUri || currentItem?.title, errorMessage)) {
+          void triggerFfmpegExtraction(effectiveUri || currentVideoUri!, currentItem?.title);
+          return;
         }
         if (errorMessage) setPlaybackError(errorMessage);
       }
       if (status === "readyToPlay") setPlaybackError(null);
     });
     return () => subscription.remove();
-  }, [player, usingCompatibilityEngine, switchToLibVlc, currentVideoUri, currentItem?.title, resolvedVideoUri, triggerFfmpegExtraction]);
+  }, [player, currentVideoUri, currentItem?.title, resolvedVideoUri, triggerFfmpegExtraction]);
 
   useEffect(() => {
     player.staysActiveInBackground = backgroundPlaybackEnabled;
@@ -430,53 +367,28 @@ export default function VideoPlayerScreen() {
     if (!currentVideoUri) return;
     let disposed = false;
     const loadForegroundVideo = async () => {
-      const preferredEngine = preferredVideoPlaybackEngine(currentVideoUri, videoSettings.decoderMode);
-      compatibilityErrorRef.current = false;
-      compatibilityStartedRef.current = false;
-      setPlaybackEngine(preferredEngine);
-      setVlcTime(0);
-      setVlcDuration(0);
-      setVlcSubtitleTracks([]);
-      setVlcSubtitleId(undefined);
       const memory = currentItem?.id ? await getPlaybackMemory(currentItem.id) : null;
       const resumeAt = resumePosition(memory, currentItem?.duration);
       lastSavedSecondRef.current = 0;
       if (resumeAt > 4) {
-        // Show mini-prompt asking user to resume or restart from beginning
         setResumePrompt({ seconds: resumeAt, visible: true });
         if (resumeTimeoutRef.current) clearTimeout(resumeTimeoutRef.current);
         resumeTimeoutRef.current = setTimeout(() => {
           setResumePrompt((prev) => (prev ? { ...prev, visible: false } : null));
         }, 8500);
-        vlcResumeSeekRef.current = 0;
       } else {
         setResumePrompt(null);
-        vlcResumeSeekRef.current = 0;
       }
 
       let playableUri = currentVideoUri;
       try {
         const cachedExtracted = await checkExtractedCache(currentVideoUri);
-        if (cachedExtracted) {
-          playableUri = cachedExtracted;
-        } else {
-          playableUri = await resolvePlayableVideoUri(currentVideoUri, currentItem?.title || currentVideoUri);
-        }
+        playableUri = cachedExtracted || await resolvePlayableVideoUri(currentVideoUri, currentItem?.title || currentVideoUri);
       } catch {
         playableUri = currentVideoUri;
       }
       if (disposed) return;
       setResolvedVideoUri(playableUri);
-
-      if (preferredEngine === "libvlc") {
-        try {
-          player.pause();
-          player.replace(null as any);
-        } catch {
-          // ignore
-        }
-        return;
-      }
       try {
         setPlaybackError(null);
         player.pause();
@@ -484,37 +396,20 @@ export default function VideoPlayerScreen() {
         player.showNowPlayingNotification = backgroundPlaybackEnabled;
         const sourcePayload = {
           uri: playableUri,
-          metadata: {
-            title: currentItem?.title || "فيديو",
-            artist: currentItem?.artist || "REMO PLAYER",
-          },
+          metadata: { title: currentItem?.title || "فيديو", artist: currentItem?.artist || "REMO PLAYER" },
         };
-        if (typeof player.replaceAsync === 'function') {
-          await player.replaceAsync(sourcePayload);
-        } else {
-          player.replace(sourcePayload);
-        }
+        if (typeof player.replaceAsync === "function") await player.replaceAsync(sourcePayload);
+        else player.replace(sourcePayload);
         if (disposed) return;
         player.play();
         setIsPlaying(true);
       } catch (error) {
         const message = error instanceof Error ? error.message : "";
-        if (!disposed) {
-          if (!usingCompatibilityEngine) {
-            if (
-              isExoPlayerSourceError(message) ||
-              isLegacyExtractionFormat(currentVideoUri || currentItem?.title)
-            ) {
-              void triggerFfmpegExtraction(playableUri, currentItem?.title);
-              return;
-            }
-            if (shouldUseLibVlcFallback(message)) {
-              switchToLibVlc();
-              return;
-            }
-          }
-          setPlaybackError("تعذر فتح هذا الفيديو. قد يكون الترميز غير مدعوم من جهاز Android أو أن الملف لم يعد متاحاً.");
+        if (!disposed && !extractionAttemptedUrisRef.current.has(playableUri) && shouldAttemptFfmpegExtraction(playableUri, message)) {
+          void triggerFfmpegExtraction(playableUri, currentItem?.title);
+          return;
         }
+        if (!disposed) setPlaybackError("تعذر فتح هذا الفيديو عبر Media3. قد يكون الترميز غير مدعوم من جهاز Android أو أن الملف لم يعد متاحاً.");
       }
     };
     void loadForegroundVideo();
@@ -529,11 +424,9 @@ export default function VideoPlayerScreen() {
         player.staysActiveInBackground = false;
         player.showNowPlayingNotification = false;
         player.replace(null as any);
-      } catch {
-        // ignore
-      }
+      } catch { /* ignore */ }
     };
-  }, [currentVideoUri, currentItem?.id, currentItem?.duration, currentItem?.title, currentItem?.artist, player, switchToLibVlc, usingCompatibilityEngine, cancelActiveExtraction, triggerFfmpegExtraction, videoBackgroundUri, videoSettings.decoderMode, backgroundPlaybackEnabled]);
+  }, [currentVideoUri, currentItem?.id, currentItem?.duration, currentItem?.title, currentItem?.artist, player, cancelActiveExtraction, triggerFfmpegExtraction, videoBackgroundUri, backgroundPlaybackEnabled]);
 
   useEffect(() => {
     const subscription = AppState.addEventListener("change", (nextAppState) => {
@@ -541,7 +434,6 @@ export default function VideoPlayerScreen() {
       player.showNowPlayingNotification = backgroundPlaybackEnabled;
       if (shouldPauseVideoForBackground(nextAppState, pipActiveOrRequestedRef.current, backgroundPlaybackEnabled)) {
         try {
-          if (usingCompatibilityEngine) void vlcViewRef.current?.pause();
           player.pause();
           setIsPlaying(false);
         } catch {
@@ -550,7 +442,7 @@ export default function VideoPlayerScreen() {
       }
     });
     return () => subscription.remove();
-  }, [player, usingCompatibilityEngine, backgroundPlaybackEnabled, videoBackgroundUri]);
+  }, [player, backgroundPlaybackEnabled, videoBackgroundUri]);
 
   const toggleBackgroundAudio = useCallback(async () => {
     const next = !backgroundPlaybackEnabled;
@@ -563,13 +455,7 @@ export default function VideoPlayerScreen() {
   useEffect(() => { player.loop = repeatMode === "one"; }, [player, repeatMode]);
   useEffect(() => {
     const subscription = player.addListener("playToEnd", () => {
-      if (
-        repeatMode === "one" ||
-        isAutoAdvancingRef.current ||
-        isSwitchingEngineRef.current ||
-        usingCompatibilityEngine ||
-        playbackErrorRef.current
-      ) {
+      if (repeatMode === "one" || isAutoAdvancingRef.current || isSwitchingEngineRef.current || playbackErrorRef.current) {
         return;
       }
       const dur = player.duration;
@@ -582,20 +468,13 @@ export default function VideoPlayerScreen() {
       }
     });
     return () => subscription.remove();
-  }, [player, playNext, repeatMode, usingCompatibilityEngine]);
-  const playbackTime = usingCompatibilityEngine ? vlcTime : player.currentTime;
-  const playbackDuration = usingCompatibilityEngine ? vlcDuration : player.duration;
+  }, [player, playNext, repeatMode]);
+  const playbackTime = player.currentTime;
+  const playbackDuration = player.duration;
   useEffect(() => {
     if (repeatStart === null || repeatEnd === null) return;
-    if (playbackTime >= repeatEnd) {
-      if (usingCompatibilityEngine) {
-        void vlcViewRef.current?.seek(repeatStart * 1000, "time");
-        setVlcTime(repeatStart);
-      } else {
-        player.currentTime = repeatStart;
-      }
-    }
-  }, [playbackTime, player, repeatStart, repeatEnd, usingCompatibilityEngine]);
+    if (playbackTime >= repeatEnd) player.currentTime = repeatStart;
+  }, [playbackTime, player, repeatStart, repeatEnd]);
 
   useEffect(() => {
     if (!currentItem?.id || playbackTime < 4) return;
@@ -647,6 +526,10 @@ export default function VideoPlayerScreen() {
     return () => clearTimeout(timeout);
   }, [speedHud]);
 
+  useEffect(() => () => {
+    if (seekHudTimerRef.current) clearTimeout(seekHudTimerRef.current);
+  }, []);
+
   useEffect(() => {
     if (!controlsVisible || controlsLocked || fitPanelOpen) return;
     const timeout = setTimeout(() => setControlsVisible(false), 3200);
@@ -677,17 +560,12 @@ export default function VideoPlayerScreen() {
     const target = resolveSafeVideoSeek(playbackTime, playbackDuration, seconds);
     if (target === null) return false;
     try {
-      if (usingCompatibilityEngine) {
-        void vlcViewRef.current?.seek(target * 1000, "time");
-        setVlcTime(target);
-        return true;
-      }
       player.currentTime = target;
       return true;
     } catch {
       return false;
     }
-  }, [playbackDuration, playbackTime, player, usingCompatibilityEngine]);
+  }, [playbackDuration, playbackTime, player]);
 
   // System MediaSession handlers for Web, Picture-in-Picture, lock-screen & Bluetooth controls
   useEffect(() => {
@@ -707,19 +585,11 @@ export default function VideoPlayerScreen() {
         void playNext(repeatMode === "all");
       });
       navigator.mediaSession.setActionHandler("play", () => {
-        if (usingCompatibilityEngine) {
-          void vlcViewRef.current?.play();
-        } else {
-          player.play();
-        }
+        player.play();
         setIsPlaying(true);
       });
       navigator.mediaSession.setActionHandler("pause", () => {
-        if (usingCompatibilityEngine) {
-          void vlcViewRef.current?.pause();
-        } else {
-          player.pause();
-        }
+        player.pause();
         setIsPlaying(false);
       });
       navigator.mediaSession.setActionHandler("seekbackward", () => {
@@ -731,7 +601,7 @@ export default function VideoPlayerScreen() {
     } catch {
       // ignore
     }
-  }, [currentItem, currentItem?.artist, playNext, playPrevious, repeatMode, usingCompatibilityEngine, player, safeSeekBy, videoSettings.seekInterval]);
+  }, [currentItem, currentItem?.artist, playNext, playPrevious, repeatMode, player, safeSeekBy, videoSettings.seekInterval]);
   const revealControls = useCallback(() => {
     setControlsVisible(true);
     setControlsActivity((activity) => activity + 1);
@@ -741,18 +611,25 @@ export default function VideoPlayerScreen() {
     setControlsVisible((visible) => !visible);
     setControlsActivity((activity) => activity + 1);
   }, [controlsLocked]);
+  const showSeekHud = useCallback((seconds: number) => {
+    if (seekHudTimerRef.current) clearTimeout(seekHudTimerRef.current);
+    setSeekHud({ seconds: Math.abs(seconds), direction: seconds >= 0 ? "forward" : "backward" });
+    seekHudTimerRef.current = setTimeout(() => {
+      setSeekHud(null);
+      seekHudTimerRef.current = null;
+    }, 900);
+  }, []);
   const restoreTemporarySpeed = useCallback(() => {
     if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
     longPressTimerRef.current = null;
-    if (usingCompatibilityEngine) return false;
     if (!temporarySpeedActiveRef.current) return false;
     player.playbackRate = originalPlaybackRateRef.current;
     temporarySpeedActiveRef.current = false;
     setTemporarySpeedActive(false);
     return true;
-  }, [player, usingCompatibilityEngine]);
+  }, [player]);
   const scheduleTemporarySpeed = useCallback(() => {
-    if (controlsLocked || usingCompatibilityEngine || !videoSettings.longPressSpeedEnabled) return;
+    if (controlsLocked || !videoSettings.longPressSpeedEnabled) return;
     if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
     longPressTimerRef.current = setTimeout(() => {
       originalPlaybackRateRef.current = player.playbackRate || speed;
@@ -762,7 +639,7 @@ export default function VideoPlayerScreen() {
       setTemporarySpeedActive(true);
       longPressTimerRef.current = null;
     }, 360);
-  }, [controlsLocked, player, speed, usingCompatibilityEngine, videoSettings.longPressSpeed, videoSettings.longPressSpeedEnabled, videoSettings.longPressVibrationEnabled]);
+  }, [controlsLocked, player, speed, videoSettings.longPressSpeed, videoSettings.longPressSpeedEnabled, videoSettings.longPressVibrationEnabled]);
   useEffect(() => () => { restoreTemporarySpeed(); }, [restoreTemporarySpeed]);
   const panResponder = useMemo(() => PanResponder.create({
     onStartShouldSetPanResponder: () => !controlsLocked,
@@ -784,7 +661,7 @@ export default function VideoPlayerScreen() {
     },
     onPanResponderMove: (_, gesture) => {
       if (Math.abs(gesture.dx) > 8 || Math.abs(gesture.dy) > 8) restoreTemporarySpeed();
-      const action = resolveVideoGesture(gesture.dx, gesture.dy, touchStartX.current, width);
+      const action = resolveVideoGesture(gesture.dx, gesture.dy, touchStartX.current, mediaSurfaceWidth);
       if (action?.type === "brightness") {
         const nextBrightness = resolveLocalBrightness(brightnessStartRef.current, gesture.dy, mediaSurfaceHeight);
         if (nextBrightness !== null) {
@@ -836,15 +713,15 @@ export default function VideoPlayerScreen() {
     },
     onPanResponderRelease: (_, gesture) => {
       if (controlsLocked) return;
-      const action = resolveVideoGesture(gesture.dx, gesture.dy, touchStartX.current, width);
+      const action = resolveVideoGesture(gesture.dx, gesture.dy, touchStartX.current, mediaSurfaceWidth);
       const wasTemporarySpeed = restoreTemporarySpeed();
-      if (action?.type === "seek") safeSeekBy(action.seconds);
+      if (action?.type === "seek" && safeSeekBy(action.seconds)) showSeekHud(action.seconds);
       if (action?.type === "volume") setVolumeHud(true);
       if (action?.type === "brightness") setBrightnessHud(true);
       if (!action && !wasTemporarySpeed) toggleControls();
     },
     onPanResponderTerminate: restoreTemporarySpeed,
-  }), [controlsLocked, mediaSurfaceHeight, player, restoreTemporarySpeed, safeSeekBy, scheduleTemporarySpeed, toggleControls, width]);
+  }), [controlsLocked, mediaSurfaceHeight, mediaSurfaceWidth, player, restoreTemporarySpeed, safeSeekBy, scheduleTemporarySpeed, showSeekHud, toggleControls]);
   const progressResponder = useMemo(
     () =>
       PanResponder.create({
@@ -888,12 +765,7 @@ export default function VideoPlayerScreen() {
           videoScrubbingTimeRef.current = target;
           setScrubbingTime(target);
 
-          if (usingCompatibilityEngine) {
-            void vlcViewRef.current?.seek(target * 1000, "time");
-            setVlcTime(target);
-          } else {
-            player.currentTime = target;
-          }
+          player.currentTime = target;
 
           if (videoScrubCooldownRef.current) clearTimeout(videoScrubCooldownRef.current);
           videoScrubCooldownRef.current = setTimeout(() => {
@@ -902,19 +774,14 @@ export default function VideoPlayerScreen() {
         },
         onPanResponderTerminate: () => {
           const target = videoScrubbingTimeRef.current;
-          if (usingCompatibilityEngine) {
-            void vlcViewRef.current?.seek(target * 1000, "time");
-            setVlcTime(target);
-          } else {
-            player.currentTime = target;
-          }
+          player.currentTime = target;
           if (videoScrubCooldownRef.current) clearTimeout(videoScrubCooldownRef.current);
           videoScrubCooldownRef.current = setTimeout(() => {
             setIsScrubbing(false);
           }, 250);
         },
       }),
-    [currentItem?.duration, playbackDuration, player, revealControls, usingCompatibilityEngine]
+    [currentItem?.duration, playbackDuration, player, revealControls]
   );
 
   const videoLibraryRoute = folderPath ? `/(tabs)/video?folderPath=${encodeURIComponent(folderPath)}` : "/(tabs)/video";
@@ -1000,12 +867,12 @@ export default function VideoPlayerScreen() {
   }, [player]);
 
   useEffect(() => {
-    if (!videoSettings.qualityBoost || usingCompatibilityEngine) return;
+    if (!videoSettings.qualityBoost) return;
     try {
       player.bufferOptions = { preferredForwardBufferDuration: 30, minBufferForPlayback: 2, prioritizeTimeOverSizeThreshold: true };
     } catch { /* keep native defaults */ }
     selectBestVideoTrack();
-  }, [player, selectBestVideoTrack, usingCompatibilityEngine, videoSettings.qualityBoost, currentItem?.id]);
+  }, [player, selectBestVideoTrack, videoSettings.qualityBoost, currentItem?.id]);
   if (!currentItem || currentItem.mediaType !== "video") {
     return <ScreenContainer><View style={styles.empty}><Text style={styles.emptyText}>اختر فيديو من مكتبتك أولاً.</Text><Pressable onPress={() => router.canGoBack() ? router.back() : router.replace(videoLibraryRoute as never)} style={styles.backButton}><Text style={styles.backText}>العودة للفيديوهات</Text></Pressable></View></ScreenContainer>;
   }
@@ -1031,9 +898,7 @@ export default function VideoPlayerScreen() {
       return;
     }
     if (mode === "hdr") {
-      if (usingCompatibilityEngine) {
-        Alert.alert("HDR عبر VLC", "سيُبقي LibVLC فك الترميز العتادي عند توفره. HDR الحقيقي يعتمد على ملف HDR وشاشة الجهاز.");
-      } else if (!bestTrack) {
+      if (!bestTrack) {
         Alert.alert("HDR غير متاح", "لم يتم العثور على مسار فيديو مدعوم لهذا الملف.");
         return;
       } else {
@@ -1048,20 +913,6 @@ export default function VideoPlayerScreen() {
     setDisplayMode(mode);
   };
   const togglePlay = async () => {
-    if (usingCompatibilityEngine) {
-      try {
-        if (isPlaying) {
-          await vlcViewRef.current?.pause();
-          setIsPlaying(false);
-        } else {
-          await vlcViewRef.current?.play();
-          setIsPlaying(true);
-        }
-      } catch {
-        setPlaybackError("تعذر تنفيذ أمر التشغيل في محرك التوافق. أعد المحاولة أو افتح ملفاً آخر.");
-      }
-      return;
-    }
     if (player.playing) { player.pause(); setIsPlaying(false); return; }
     player.staysActiveInBackground = backgroundPlaybackEnabled;
     player.showNowPlayingNotification = backgroundPlaybackEnabled;
@@ -1071,11 +922,6 @@ export default function VideoPlayerScreen() {
   const cycleSpeed = () => {
     const next = nextVideoPlaybackSpeed(speed);
     try {
-      if (usingCompatibilityEngine) {
-        setSpeed(next);
-        setSpeedHud(true);
-        return;
-      }
       player.preservesPitch = true;
       player.playbackRate = next;
       setSpeed(next);
@@ -1084,8 +930,8 @@ export default function VideoPlayerScreen() {
       Alert.alert("تعذر تغيير السرعة", "لا يدعم هذا الفيديو تغيير السرعة حالياً.");
     }
   };
-  const toggleMute = () => { const next = !muted; if (!usingCompatibilityEngine) player.muted = next; setMuted(next); };
-  const openPip = async () => { if (!pipSupported) { Alert.alert("النافذة العائمة", "وضع النافذة العائمة غير مدعوم على هذا الجهاز أو يحتاج تفعيله من إعدادات النظام."); return; } pipActiveOrRequestedRef.current = true; try { if (usingCompatibilityEngine) await vlcViewRef.current?.startPictureInPicture(); else await viewRef.current?.startPictureInPicture(); } catch { pipActiveOrRequestedRef.current = false; Alert.alert("النافذة العائمة", "تعذر بدء النافذة العائمة الآن. تحقق من السماح بها لتطبيق REMO PLAYER في إعدادات Android."); } };
+  const toggleMute = () => { const next = !muted; player.muted = next; setMuted(next); };
+  const openPip = async () => { if (!pipSupported) { Alert.alert("النافذة العائمة", "وضع النافذة العائمة غير مدعوم على هذا الجهاز أو يحتاج تفعيله من إعدادات النظام."); return; } pipActiveOrRequestedRef.current = true; try { await viewRef.current?.startPictureInPicture(); } catch { pipActiveOrRequestedRef.current = false; Alert.alert("النافذة العائمة", "تعذر بدء النافذة العائمة الآن. تحقق من السماح بها لتطبيق REMO PLAYER في إعدادات Android."); } };
   const setAbPoint = () => { if (repeatStart === null || repeatEnd !== null) { setRepeatStart(playbackTime); setRepeatEnd(null); Alert.alert("تكرار A–B", "تم تحديد النقطة A. انتقل إلى نهاية المقطع واضغط الزر مرة أخرى لتحديد B."); } else { const end = Math.max(playbackTime, repeatStart + 1); setRepeatEnd(end); Alert.alert("تكرار A–B", `سيُكرر المشغل المقطع بين ${formatDuration(repeatStart)} و${formatDuration(end)}.`); } };
   const resetAb = () => { setRepeatStart(null); setRepeatEnd(null); };
   const previousVideo = async () => {
@@ -1142,67 +988,21 @@ export default function VideoPlayerScreen() {
       Alert.alert("تعذر اختيار الترجمة", "لا يدعم Android مسار الترجمة المحدد لهذا الفيديو.");
     }
   };
-  const selectCompatibilitySubtitle = (trackId: number | undefined) => {
-    setVlcSubtitleId(trackId);
-    setSubtitleEnabled(trackId !== -1 || Boolean(subtitleTrack));
-  };
-  const handleCompatibilityFirstPlay = (info: LibVlcMediaInfo) => {
-    compatibilityErrorRef.current = false;
-    compatibilityStartedRef.current = true;
-    setVlcDuration(Math.max(0, info.length / 1000));
-    setSourceAspect(resolveSourceAspect((info as any)?.width, (info as any)?.height));
-    setPlaybackError(null);
-    setIsPlaying(true);
-    if (vlcResumeSeekRef.current > 0) {
-      const target = vlcResumeSeekRef.current;
-      vlcResumeSeekRef.current = 0;
-      void vlcViewRef.current?.seek(target * 1000, "time");
-      setVlcTime(target);
-    }
-  };
-  const handleCompatibilityStopped = () => {
-    setIsPlaying(false);
-    if (!shouldAdvanceAfterCompatibilityStop({
-      hasStarted: compatibilityStartedRef.current,
-      hasError: compatibilityErrorRef.current,
-      isNavigating: isNavigatingVideoRef.current,
-      isRepeatingOne: repeatMode === "one",
-      isAutoAdvancing: isAutoAdvancingRef.current,
-    })) return;
-    if (vlcDuration > 1 && vlcTime < Math.max(0, vlcDuration - 2)) {
-      return;
-    }
-    isAutoAdvancingRef.current = true;
-    void playNext(repeatMode === "all").then((advanced) => {
-      if (!advanced) setIsPlaying(false);
-    }).finally(() => { isAutoAdvancingRef.current = false; });
-  };
-  const handleCompatibilityError = (message: string) => {
-    compatibilityErrorRef.current = true;
-    compatibilityStartedRef.current = false;
-    setIsPlaying(false);
-    setPlaybackError(`تعذر على محرك التوافق فتح هذا الفيديو: ${message}. قد يكون امتداداً خاصاً بجهاز التسجيل أو ملفاً تالفاً.`);
-  };
   const retryCurrentVideo = async () => {
     if (!currentVideoUri) return;
     setPlaybackError(null);
     const playableUri = resolvedVideoUri || currentVideoUri;
-    if (usingCompatibilityEngine) {
-      compatibilityErrorRef.current = false;
-      compatibilityStartedRef.current = false;
-      setCompatibilityAttempt((attempt) => attempt + 1);
-      return;
-    }
     try {
-      if (typeof player.replaceAsync === "function") {
-        await player.replaceAsync({ uri: playableUri });
-      } else {
-        player.replace({ uri: playableUri });
-      }
+      if (typeof player.replaceAsync === "function") await player.replaceAsync({ uri: playableUri });
+      else player.replace({ uri: playableUri });
       player.play();
       setIsPlaying(true);
     } catch {
-      switchToLibVlc();
+      if (!extractionAttemptedUrisRef.current.has(playableUri) && shouldAttemptFfmpegExtraction(playableUri, "source error")) {
+        void triggerFfmpegExtraction(playableUri, currentItem?.title);
+      } else {
+        setPlaybackError("تعذر إعادة تشغيل الفيديو عبر Media3.");
+      }
     }
   };
   const importSubtitleFile = async () => { try { const result = await DocumentPicker.getDocumentAsync({ type: "*/*", multiple: false, copyToCacheDirectory: true }); if (result.canceled) return; const asset = result.assets[0]; if (!supportsSubtitleImport(asset.name)) { Alert.alert("صيغة ترجمة غير مدعومة", "اختر ملف ترجمة نصياً من صيغ SRT أو VTT أو ASS أو SSA أو SAMI أو SUB أو MPL أو PJS أو TXT."); return; } const content = await FileSystem.readAsStringAsync(asset.uri, { encoding: FileSystem.EncodingType.UTF8 }); const cues = parseSubtitleFile(content, asset.name); const extension = asset.name.split(".").pop()?.toUpperCase() ?? "SUB"; const track: LocalSubtitleTrack = { targetLanguage: `ملف ${extension}`, detectedLanguage: "ترجمة محلية", createdAt: Date.now(), cues }; await saveLocalSubtitles(currentItem.id, track); setSubtitleTrack(track); setSubtitleEnabled(true); Alert.alert("تم استيراد الترجمة", `أُضيفت ${cues.length} أسطر من ملف ${asset.name}.`); } catch (error) { const message = error instanceof Error ? error.message : "تعذر قراءة ملف الترجمة."; Alert.alert("تعذر استيراد الترجمة", message); } };
@@ -1211,7 +1011,7 @@ export default function VideoPlayerScreen() {
   const topActions: { icon: keyof typeof MaterialIcons.glyphMap; label: string; active?: boolean; onPress: () => void }[] = [
     ...displayModes.map((mode) => ({ icon: displayIcon(mode.id), label: mode.label, active: displayMode === mode.id, onPress: () => chooseMode(mode.id) })),
     { icon: "translate", label: "ترجمة", active: Boolean(subtitleTrack), onPress: () => setTranslationOpen(true) },
-    { icon: "subtitles", label: "مسارات", active: usingCompatibilityEngine ? vlcSubtitleId !== undefined && vlcSubtitleId !== -1 : Boolean(embeddedSubtitleId), onPress: () => setSubtitlePanelOpen(true) },
+    { icon: "subtitles", label: "مسارات", active: Boolean(embeddedSubtitleId), onPress: () => setSubtitlePanelOpen(true) },
     { icon: "subtitles", label: "استيراد", onPress: () => void importSubtitleFile() },
     { icon: "edit", label: "تحرير", onPress: () => router.push("/player/edit-video" as never) },
     { icon: "picture-in-picture-alt", label: "نافذة", onPress: () => void openPip() },
@@ -1224,35 +1024,22 @@ export default function VideoPlayerScreen() {
     <View style={[styles.root, isLandscape && styles.landscapeRoot]}>
         <View onLayout={(event) => { const { width: nextWidth, height: nextHeight } = event.nativeEvent.layout; if (nextWidth > 0 && nextHeight > 0) setSurfaceSize({ width: nextWidth, height: nextHeight }); }} style={[styles.mediaSurface, isLandscape && styles.landscapeSurface]}>
         <View style={[styles.videoContainer, { overflow: "hidden" }, frameStyle, mirrored && styles.mirrored]}>
-          {usingCompatibilityEngine ? (
-            <LibVlcPlayerView
-              // تعديل 2: إضافة playbackEngine إلى key لضمان إعادة التحميل عند التبديل
-              key={`${currentItem.uri}-${compatibilityAttempt}-${playbackEngine}`}
-              ref={vlcViewRef}
-              style={styles.video}
-              source={resolvedVideoUri || currentItem.uri}
-              options={["--file-caching=1000", "--network-caching=1000", videoSettings.decoderMode === "software" ? "--avcodec-hw=none" : "--avcodec-hw=any"]}
-              contentFit={effectiveFit}
-              rate={Math.max(0.25, speed)}
-              volume={100}
-              mute={muted}
-              repeat={repeatMode === "one"}
-              autoplay
-              pictureInPicture={pipSupported}
-              tracks={vlcSubtitleId === undefined ? undefined : { subtitle: vlcSubtitleId }}
-              onPlaying={() => { setIsPlaying(true); setPlaybackError(null); }}
-              onPaused={() => setIsPlaying(false)}
-              onStopped={handleCompatibilityStopped}
-              onEncounteredError={({ message }) => handleCompatibilityError(message)}
-              onTimeChanged={({ value }) => setVlcTime(Math.max(0, value / 1000))}
-              onESAdded={(tracks) => setVlcSubtitleTracks(tracks.subtitle)}
-              onFirstPlay={handleCompatibilityFirstPlay}
-              onPictureInPictureStart={() => { pipActiveOrRequestedRef.current = true; setControlsVisible(false); }}
-              onPictureInPictureStop={() => { pipActiveOrRequestedRef.current = false; }}
-            />
-          ) : (
-            <VideoView ref={viewRef} onFirstFrameRender={handleFirstFrame} onPictureInPictureStart={() => { pipActiveOrRequestedRef.current = true; setControlsVisible(false); }} onPictureInPictureStop={() => { pipActiveOrRequestedRef.current = false; }} style={styles.video} player={player} nativeControls={false} allowsFullscreen allowsPictureInPicture startsPictureInPictureAutomatically={false} contentFit={effectiveFit} contentPosition={{ dx: 0, dy: 0 }} surfaceType={displayMode === "hdr" ? "surfaceView" : "textureView"} useExoShutter={false} />
-          )}
+          <VideoView
+            ref={viewRef}
+            onFirstFrameRender={handleFirstFrame}
+            onPictureInPictureStart={() => { pipActiveOrRequestedRef.current = true; setControlsVisible(false); }}
+            onPictureInPictureStop={() => { pipActiveOrRequestedRef.current = false; }}
+            style={styles.video}
+            player={player}
+            nativeControls={false}
+            allowsFullscreen
+            allowsPictureInPicture
+            startsPictureInPictureAutomatically={false}
+            contentFit={effectiveFit}
+            contentPosition={{ dx: 0, dy: 0 }}
+            surfaceType={displayMode === "hdr" ? "surfaceView" : "textureView"}
+            useExoShutter={false}
+          />
         </View>
         {videoTitleVisible ? (
           <Pressable
@@ -1280,6 +1067,7 @@ export default function VideoPlayerScreen() {
         {subtitleEnabled && activeCue ? <View pointerEvents="none" style={[styles.subtitleOverlay, { backgroundColor: subtitleAppearance.backgroundColor }]}><Text style={[styles.subtitleText, { color: subtitleAppearance.color, fontSize: subtitleAppearance.fontSize, lineHeight: Math.round(subtitleAppearance.fontSize * 1.4) }]}>{activeCue.text}</Text></View> : null}
         {volumeHud ? <><View pointerEvents="none" style={[styles.gestureMeter, styles.volumeMeter]}><View style={styles.gestureTrack}><View style={[styles.gestureFill, { height: `${Math.round(volume * 100)}%` }]} /></View><MaterialIcons name="volume-up" size={28} color={colors.text} /></View><View pointerEvents="none" style={styles.gestureReadout}><Text style={styles.gestureReadoutText}>الصوت: {Math.round(volume * 100)}%</Text></View></> : null}
         {brightnessHud ? <><View pointerEvents="none" style={[styles.gestureMeter, styles.brightnessMeter]}><View style={styles.gestureTrack}><View style={[styles.gestureFill, { height: `${Math.round(localBrightness * 100)}%` }]} /></View><MaterialIcons name="brightness-high" size={28} color={colors.text} /></View><View pointerEvents="none" style={styles.gestureReadout}><Text style={styles.gestureReadoutText}>السطوع داخل المشغل: {Math.round(localBrightness * 100)}%</Text></View></> : null}
+        {seekHud ? <View pointerEvents="none" style={styles.seekHud}><MaterialIcons name={seekHud.direction === "forward" ? "fast-forward" : "fast-rewind"} size={25} color={colors.cyan} /><Text style={styles.seekHudText}>{seekHud.direction === "forward" ? "تقديم" : "رجوع"} {seekHud.seconds} ث</Text></View> : null}
         {temporarySpeedActive ? <View pointerEvents="none" style={[styles.temporarySpeedHud, { top: 24, minWidth: 250, minHeight: 54, paddingHorizontal: 14, flexDirection: "row-reverse", gap: 8 }]}><MaterialIcons name="fast-forward" size={23} color={colors.text} /><Text style={styles.volumeText}>زيادة سرعة التشغيل <Text style={{ color: "#39D353" }}>2×</Text></Text></View> : null}
         {speedHud && !temporarySpeedActive ? <View pointerEvents="none" style={[styles.temporarySpeedHud, { top: 24, minWidth: 130, minHeight: 45, paddingHorizontal: 14 }]}><Text style={styles.volumeText}>السرعة {speed}×</Text></View> : null}
         {playbackError ? (
@@ -1296,11 +1084,6 @@ export default function VideoPlayerScreen() {
                   style={[styles.retryButton, { backgroundColor: "#10B981" }]}
                 >
                   <Text style={[styles.retryText, { color: "#FFFFFF" }]}>معالجة عبر FFmpeg</Text>
-                </Pressable>
-              ) : null}
-              {!usingCompatibilityEngine ? (
-                <Pressable onPress={switchToLibVlc} style={[styles.retryButton, { backgroundColor: colors.cyan }]}>
-                  <Text style={[styles.retryText, { color: colors.background }]}>محرك التوافق (VLC)</Text>
                 </Pressable>
               ) : null}
               <Pressable onPress={exitVideo} style={[styles.retryButton, { backgroundColor: "rgba(255,255,255,0.18)" }]}>
@@ -1329,15 +1112,6 @@ export default function VideoPlayerScreen() {
               </View>
               <Text style={styles.extractionPercent}>{Math.round(extractionProgress.percent)}%</Text>
               <View style={{ flexDirection: "row-reverse", gap: 10, marginTop: 10 }}>
-                <Pressable
-                  onPress={() => {
-                    cancelActiveExtraction();
-                    switchToLibVlc();
-                  }}
-                  style={[styles.retryButton, { backgroundColor: colors.cyan }]}
-                >
-                  <Text style={[styles.retryText, { color: colors.background }]}>تشغيل عبر VLC فوراً</Text>
-                </Pressable>
                 <Pressable
                   onPress={cancelActiveExtraction}
                   style={[styles.retryButton, { backgroundColor: "rgba(255,255,255,0.18)" }]}
@@ -1390,12 +1164,7 @@ export default function VideoPlayerScreen() {
                 onPress={() => {
                   const target = resumePrompt.seconds;
                   setResumePrompt(null);
-                  if (usingCompatibilityEngine) {
-                    void vlcViewRef.current?.seek(target * 1000, "time");
-                    setVlcTime(target);
-                  } else {
-                    player.currentTime = target;
-                  }
+                  player.currentTime = target;
                 }}
                 style={({ pressed }) => [styles.resumeButtonPrimary, pressed && { opacity: 0.75 }]}
               >
@@ -1405,12 +1174,7 @@ export default function VideoPlayerScreen() {
               <Pressable
                 onPress={() => {
                   setResumePrompt(null);
-                  if (usingCompatibilityEngine) {
-                    void vlcViewRef.current?.seek(0, "time");
-                    setVlcTime(0);
-                  } else {
-                    player.currentTime = 0;
-                  }
+                  player.currentTime = 0;
                 }}
                 style={({ pressed }) => [styles.resumeButtonSecondary, pressed && { opacity: 0.75 }]}
               >
@@ -1488,18 +1252,7 @@ export default function VideoPlayerScreen() {
               </View>
 
               <Text style={styles.subtitleMenuSection}>مسارات الترجمة المضمّنة</Text>
-              {usingCompatibilityEngine ? (
-                <>
-                  <Pressable onPress={() => selectCompatibilitySubtitle(-1)} style={[styles.subtitleOption, vlcSubtitleId === -1 && styles.subtitleOptionActive]}>
-                    <Text style={[styles.subtitleOptionText, vlcSubtitleId === -1 && styles.subtitleOptionTextActive]}>إيقاف الترجمة المضمنة</Text>
-                  </Pressable>
-                  {vlcSubtitleTracks.length ? vlcSubtitleTracks.map((track) => (
-                    <Pressable key={track.id} onPress={() => selectCompatibilitySubtitle(track.id)} style={[styles.subtitleOption, vlcSubtitleId === track.id && styles.subtitleOptionActive]}>
-                      <Text style={[styles.subtitleOptionText, vlcSubtitleId === track.id && styles.subtitleOptionTextActive]}>{track.name || "مسار ترجمة"}</Text>
-                    </Pressable>
-                  )) : <Text style={styles.noSubtitleText}>لم يعلن محرك التوافق عن مسار ترجمة مضمّن.</Text>}
-                </>
-              ) : (
+
                 <>
                   <Pressable onPress={() => selectEmbeddedSubtitle(null)} style={[styles.subtitleOption, embeddedSubtitleId === null && styles.subtitleOptionActive]}>
                     <Text style={[styles.subtitleOptionText, embeddedSubtitleId === null && styles.subtitleOptionTextActive]}>إيقاف الترجمة المضمنة</Text>
@@ -1510,7 +1263,7 @@ export default function VideoPlayerScreen() {
                     </Pressable>
                   )) : <Text style={styles.noSubtitleText}>لا يحتوي هذا الفيديو على مسارات ترجمة مضمّنة.</Text>}
                 </>
-              )}
+
               </ScrollView>
             </View>
           </View>
@@ -1584,9 +1337,9 @@ const styles = StyleSheet.create({
   gestureFill: { width: "100%", borderRadius: 4, backgroundColor: "#39D353" },
   gestureReadout: { position: "absolute", top: 20, alignSelf: "center", zIndex: 3, elevation: 3, paddingHorizontal: 14, paddingVertical: 9, borderRadius: 12, backgroundColor: "rgba(0,0,0,0.70)" },
   gestureReadoutText: { color: colors.text, fontSize: 16, fontWeight: "900" },
+  seekHud: { position: "absolute", top: "42%", alignSelf: "center", zIndex: 4, elevation: 4, minWidth: 128, minHeight: 54, paddingHorizontal: 16, borderRadius: 18, flexDirection: "row-reverse", alignItems: "center", justifyContent: "center", gap: 8, backgroundColor: "rgba(1,8,16,0.82)", borderWidth: 1, borderColor: "rgba(72,207,255,0.52)" },
+  seekHudText: { color: colors.text, fontSize: 15, fontWeight: "900" },
   temporarySpeedHud: { position: "absolute", alignSelf: "center", zIndex: 3, elevation: 3, borderRadius: 18, backgroundColor: "rgba(0,0,0,0.68)", alignItems: "center", justifyContent: "center" },
-  compatibilityBadge: { position: "absolute", top: 22, zIndex: 4, elevation: 4, minHeight: 28, paddingHorizontal: 9, borderRadius: 10, flexDirection: "row-reverse", alignItems: "center", gap: 4, backgroundColor: colors.cyan },
-  compatibilityBadgeText: { color: colors.background, fontSize: 10, fontWeight: "900" },
   extractionOverlay: {
     ...StyleSheet.absoluteFillObject,
     zIndex: 7,

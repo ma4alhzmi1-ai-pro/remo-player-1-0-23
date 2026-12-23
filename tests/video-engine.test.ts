@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
 
-import { preferredVideoPlaybackEngine, shouldAdvanceAfterCompatibilityStop, shouldUseLibVlcFallback } from "../lib/video-engine";
+import { preferredVideoPlaybackEngine, shouldAdvanceAfterCompatibilityStop, shouldAttemptFfmpegExtraction } from "../lib/video-engine";
 
 describe("video playback engine selection", () => {
-  it("routes MVR and MP5 files to the compatibility engine before playback", () => {
-    expect(preferredVideoPlaybackEngine("camera-recording.MVR")).toBe("libvlc");
-    expect(preferredVideoPlaybackEngine("archive.mp5")).toBe("libvlc");
+  it("routes every file through Media3, including legacy extensions", () => {
+    expect(preferredVideoPlaybackEngine("camera-recording.MVR")).toBe("media3");
+    expect(preferredVideoPlaybackEngine("archive.mp5", "software")).toBe("media3");
   });
 
   it("keeps common MP4 and FLV files on Media3 before a decoder error", () => {
@@ -13,16 +13,10 @@ describe("video playback engine selection", () => {
     expect(preferredVideoPlaybackEngine("legacy.flv")).toBe("media3");
   });
 
-  it("uses the compatibility fallback only for meaningful Media3 playback failures", () => {
-    expect(shouldUseLibVlcFallback("Decoder initialization failed")).toBe(true);
-    expect(shouldUseLibVlcFallback("Unsupported container format")).toBe(true);
-    expect(shouldUseLibVlcFallback("Network is slow")).toBe(false);
-  });
-
-  it("falls back for parser and renderer failures reported asynchronously", () => {
-    expect(shouldUseLibVlcFallback("Unable to parse malformed media source")).toBe(true);
-    expect(shouldUseLibVlcFallback("Video renderer initialization failed")).toBe(true);
-    expect(shouldUseLibVlcFallback("Media period failed to load track")).toBe(true);
+  it("requests FFmpeg preparation only for legacy/source errors", () => {
+    expect(shouldAttemptFfmpegExtraction("archive.mvr")).toBe(true);
+    expect(shouldAttemptFfmpegExtraction("movie.mp4", "Source error: extractor failed")).toBe(true);
+    expect(shouldAttemptFfmpegExtraction("movie.mp4", "Network is slow")).toBe(false);
   });
 
   it("does not advance after a compatibility stop before first play", () => {

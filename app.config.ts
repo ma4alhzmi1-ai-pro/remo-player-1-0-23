@@ -129,12 +129,6 @@ const config: ExpoConfig = {
       },
     ],
     [
-      "expo-libvlc-player",
-      {
-        supportsPictureInPicture: true,
-      },
-    ],
-    [
       "expo-splash-screen",
       {
         image: "./assets/images/splash-icon.png",
