@@ -66,6 +66,9 @@ export default function AudioPlayerScreen() {
     shuffle,
     toggleShuffle,
     playbackQueue,
+    playItem,
+    speed,
+    setSpeed,
     showMiniPlayer,
   } = usePlayer();
 
@@ -78,6 +81,10 @@ export default function AudioPlayerScreen() {
   const [playlistModalVisible, setPlaylistModalVisible] = useState(false);
   const [lyricsModalVisible, setLyricsModalVisible] = useState(false);
   const [propertiesModalVisible, setPropertiesModalVisible] = useState(false);
+  const [speedModalVisible, setSpeedModalVisible] = useState(false);
+  const [queueModalVisible, setQueueModalVisible] = useState(false);
+  const [abStart, setAbStart] = useState<number | null>(null);
+  const [abEnd, setAbEnd] = useState<number | null>(null);
   const [newPlaylistName, setNewPlaylistName] = useState("");
   const [editedLyrics, setEditedLyrics] = useState("");
   const [fileDetails, setFileDetails] = useState<{ sizeStr: string; path: string }>({
@@ -275,6 +282,34 @@ export default function AudioPlayerScreen() {
     });
     return () => backHandler.remove();
   }, [exitAudio]);
+
+  // A-B loop reset & enforcement
+  useEffect(() => {
+    setAbStart(null);
+    setAbEnd(null);
+  }, [currentItem?.id]);
+
+  useEffect(() => {
+    if (abStart === null || abEnd === null || isScrubbing) return;
+    if (currentTime >= abEnd) {
+      void seekTo(abStart);
+    }
+  }, [abStart, abEnd, currentTime, isScrubbing, seekTo]);
+
+  const toggleAbLoop = () => {
+    if (abStart === null) {
+      setAbStart(effectiveTime);
+      setAbEnd(null);
+      return;
+    }
+    if (abEnd === null) {
+      const targetEnd = Math.max(effectiveTime, abStart + 1);
+      setAbEnd(targetEnd);
+      return;
+    }
+    setAbStart(null);
+    setAbEnd(null);
+  };
 
   // Sleep timer manager
   useEffect(() => {
@@ -922,6 +957,62 @@ export default function AudioPlayerScreen() {
             </View>
           </View>
 
+          {/* Quick Pro Audio Strip: Speed, Booster, Equalizer, A-B, Queue */}
+          <View style={styles.proStrip}>
+            <Pressable
+              onPress={() => setSpeedModalVisible(true)}
+              style={({ pressed }) => [styles.proChip, speed !== 1 && styles.proChipActive, pressed && styles.pressedIcon]}
+              accessibilityLabel="سرعة التشغيل"
+            >
+              <MaterialIcons name="speed" size={16} color={speed !== 1 ? "#06101A" : "#00F2FE"} />
+              <Text style={[styles.proChipText, speed !== 1 && styles.proChipTextActive]}>{speed}×</Text>
+            </Pressable>
+
+            <Pressable
+              onPress={() => {
+                const next = systemVolume < 1.2 ? 1.5 : systemVolume < 1.75 ? 2.0 : 1.0;
+                applyDirectVolumeBoost(next);
+                void applyAbsoluteAudioBoost({ enabled: next > 1.0, gainLevel: next >= 1.9 ? 100 : next > 1.0 ? 60 : 0, clarityBoost: next > 1.0 });
+              }}
+              style={({ pressed }) => [styles.proChip, systemVolume > 1.0 && styles.proChipBoost, pressed && styles.pressedIcon]}
+              accessibilityLabel="تعزيز الصوت"
+            >
+              <MaterialIcons name="bolt" size={16} color={systemVolume > 1.0 ? "#06101A" : "#F59E0B"} />
+              <Text style={[styles.proChipText, systemVolume > 1.0 && styles.proChipTextActive]}>
+                {Math.round(systemVolume * 100)}%
+              </Text>
+            </Pressable>
+
+            <Pressable
+              onPress={() => router.push("/player/equalizer")}
+              style={({ pressed }) => [styles.proChip, pressed && styles.pressedIcon]}
+              accessibilityLabel="المعادل الصوتي"
+            >
+              <MaterialIcons name="graphic-eq" size={16} color="#00F2FE" />
+              <Text style={styles.proChipText}>المعادل</Text>
+            </Pressable>
+
+            <Pressable
+              onPress={toggleAbLoop}
+              style={({ pressed }) => [styles.proChip, abStart !== null && styles.proChipActive, pressed && styles.pressedIcon]}
+              accessibilityLabel="تكرار A-B"
+            >
+              <MaterialIcons name="loop" size={16} color={abStart !== null ? "#06101A" : "#FFFFFF"} />
+              <Text style={[styles.proChipText, abStart !== null && styles.proChipTextActive]}>
+                {abStart === null ? "A-B" : abEnd === null ? "حدد B" : "A↔B"}
+              </Text>
+            </Pressable>
+
+            <Pressable
+              onPress={() => setQueueModalVisible(true)}
+              style={({ pressed }) => [styles.proChip, pressed && styles.pressedIcon]}
+              accessibilityLabel="قائمة الانتظار"
+            >
+              <MaterialIcons name="queue-music" size={16} color="#00F2FE" />
+              <Text style={styles.proChipText}>{playbackQueue.length}</Text>
+            </Pressable>
+          </View>
+
           {/* Scrubber & Progress Bar */}
           <View style={styles.progressSection}>
             <View style={styles.timeRow}>
@@ -1319,6 +1410,89 @@ export default function AudioPlayerScreen() {
               )}
 
               <Pressable onPress={() => setSleepModalVisible(false)} style={styles.dialogCancelButton}>
+                <Text style={styles.dialogCancelText}>إغلاق</Text>
+              </Pressable>
+            </View>
+          </Pressable>
+        </Modal>
+
+        {/* Playback Speed Modal */}
+        <Modal
+          visible={speedModalVisible}
+          transparent
+          animationType="fade"
+          onRequestClose={() => setSpeedModalVisible(false)}
+        >
+          <Pressable style={styles.modalBackdrop} onPress={() => setSpeedModalVisible(false)}>
+            <View style={styles.dialogCard} onStartShouldSetResponder={() => true}>
+              <Text style={styles.dialogTitle}>سرعة تشغيل الصوت ({speed}×)</Text>
+              <View style={styles.sleepOptionsGrid}>
+                {[0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5].map((rate) => (
+                  <Pressable
+                    key={rate}
+                    onPress={() => {
+                      setSpeed(rate);
+                      setSpeedModalVisible(false);
+                    }}
+                    style={[styles.sleepButton, speed === rate && styles.sleepButtonActive]}
+                  >
+                    <Text style={[styles.sleepButtonText, speed === rate && styles.sleepButtonTextActive]}>
+                      {rate}×
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+              <Pressable onPress={() => setSpeedModalVisible(false)} style={styles.dialogCancelButton}>
+                <Text style={styles.dialogCancelText}>إغلاق</Text>
+              </Pressable>
+            </View>
+          </Pressable>
+        </Modal>
+
+        {/* Active Queue Modal */}
+        <Modal
+          visible={queueModalVisible}
+          transparent
+          animationType="slide"
+          onRequestClose={() => setQueueModalVisible(false)}
+        >
+          <Pressable style={styles.modalBackdrop} onPress={() => setQueueModalVisible(false)}>
+            <View style={[styles.dialogCard, { maxHeight: "75%", width: "92%" }]} onStartShouldSetResponder={() => true}>
+              <View style={styles.propertiesHead}>
+                <MaterialIcons name="queue-music" size={24} color="#00F2FE" />
+                <Text style={styles.dialogTitle}>قائمة التشغيل الحالية ({playbackQueue.length})</Text>
+              </View>
+              <ScrollView style={{ maxHeight: 340 }} showsVerticalScrollIndicator={false}>
+                {playbackQueue.map((track, idx) => {
+                  const active = track.id === currentItem.id || track.uri === currentItem.uri;
+                  return (
+                    <Pressable
+                      key={`${track.id}-${idx}`}
+                      onPress={() => {
+                        setQueueModalVisible(false);
+                        void playItem(track, playbackQueue);
+                      }}
+                      style={[styles.queueRow, active && styles.queueRowActive]}
+                    >
+                      <Text style={styles.queueDuration}>{formatDuration(track.duration)}</Text>
+                      <View style={{ flex: 1, alignItems: "flex-end" }}>
+                        <Text numberOfLines={1} style={[styles.queueTitle, active && { color: "#00F2FE" }]}>
+                          {track.title}
+                        </Text>
+                        <Text numberOfLines={1} style={styles.queueArtist}>
+                          {track.artist || "فنان غير معروف"}
+                        </Text>
+                      </View>
+                      <MaterialIcons
+                        name={active ? "graphic-eq" : "music-note"}
+                        size={20}
+                        color={active ? "#00F2FE" : "#9FAAB8"}
+                      />
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+              <Pressable onPress={() => setQueueModalVisible(false)} style={styles.dialogCancelButton}>
                 <Text style={styles.dialogCancelText}>إغلاق</Text>
               </Pressable>
             </View>
@@ -2086,5 +2260,71 @@ const styles = StyleSheet.create({
   cancelSleepBtnText: {
     color: "#FF5252",
     fontSize: 14,
+  },
+  proStrip: {
+    flexDirection: "row-reverse",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 6,
+    marginHorizontal: 18,
+    marginBottom: 10,
+  },
+  proChip: {
+    flex: 1,
+    minHeight: 34,
+    paddingHorizontal: 6,
+    borderRadius: 12,
+    backgroundColor: "rgba(10, 22, 38, 0.72)",
+    borderWidth: 1,
+    borderColor: "rgba(255, 255, 255, 0.14)",
+    flexDirection: "row-reverse",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 4,
+  },
+  proChipActive: {
+    backgroundColor: "#00F2FE",
+    borderColor: "#00F2FE",
+  },
+  proChipBoost: {
+    backgroundColor: "#F59E0B",
+    borderColor: "#F59E0B",
+  },
+  proChipText: {
+    color: "#FFFFFF",
+    fontSize: 11,
+    fontWeight: "800",
+  },
+  proChipTextActive: {
+    color: "#06101A",
+    fontWeight: "900",
+  },
+  queueRow: {
+    flexDirection: "row-reverse",
+    alignItems: "center",
+    gap: 10,
+    paddingVertical: 10,
+    paddingHorizontal: 10,
+    borderRadius: 12,
+    borderBottomWidth: 1,
+    borderBottomColor: "rgba(255,255,255,0.07)",
+  },
+  queueRowActive: {
+    backgroundColor: "rgba(0, 242, 254, 0.12)",
+  },
+  queueTitle: {
+    color: "#FFFFFF",
+    fontSize: 13,
+    fontWeight: "800",
+    textAlign: "right",
+  },
+  queueArtist: {
+    color: "#A098B2",
+    fontSize: 11,
+    textAlign: "right",
+  },
+  queueDuration: {
+    color: "#A098B2",
+    fontSize: 11,
   },
 });

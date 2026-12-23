@@ -179,6 +179,9 @@ export default function VideoPlayerScreen() {
   const [subtitleAppearance, setSubtitleAppearance] = useState(defaultSubtitleAppearance);
   const [systemBrightnessLinked, setSystemBrightnessLinked] = useState(false);
   const [sleepModalOpen, setSleepModalOpen] = useState(false);
+  const [speedModalOpen, setSpeedModalOpen] = useState(false);
+  const [infoModalOpen, setInfoModalOpen] = useState(false);
+  const [selectedAudioTrackId, setSelectedAudioTrackId] = useState<string | null>(null);
   const [videoSleepMinutes, setVideoSleepMinutes] = useState<number | null>(null);
   const [sleepOnVideoEnd, setSleepOnVideoEnd] = useState(false);
   const subtitleAppearanceReadyRef = useRef(false);
@@ -390,11 +393,13 @@ export default function VideoPlayerScreen() {
   }, []);
 
   useEffect(() => {
+    setSelectedAudioTrackId(player.audioTrack?.id ?? null);
     if (audioTracks.length === 0) return;
     const selected = matchPreferredAudioTrack(audioTracks, videoSettings.preferredAudioLanguage, systemLanguageCode);
     if (!selected || player.audioTrack?.id === selected.id) return;
     try {
       player.audioTrack = selected;
+      setSelectedAudioTrackId(selected.id);
     } catch {
       // ignore unsupported track switching on device
     }
@@ -1290,6 +1295,14 @@ export default function VideoPlayerScreen() {
         setFitPanelOpen(false);
         return true;
       }
+      if (speedModalOpen) {
+        setSpeedModalOpen(false);
+        return true;
+      }
+      if (infoModalOpen) {
+        setInfoModalOpen(false);
+        return true;
+      }
       if (translationOpen) {
         setTranslationOpen(false);
         return true;
@@ -1299,7 +1312,7 @@ export default function VideoPlayerScreen() {
     };
     const subscription = BackHandler.addEventListener("hardwareBackPress", onHardwareBack);
     return () => subscription.remove();
-  }, [controlsLocked, subtitlePanelOpen, fitPanelOpen, translationOpen, exitVideo]);
+  }, [controlsLocked, subtitlePanelOpen, fitPanelOpen, speedModalOpen, infoModalOpen, translationOpen, exitVideo]);
 
   if (!currentItem || currentItem.mediaType !== "video") {
     return <ScreenContainer><View style={styles.empty}><Text style={styles.emptyText}>اختر فيديو من مكتبتك أولاً.</Text><Pressable onPress={() => router.canGoBack() ? router.back() : router.replace(videoLibraryRoute as never)} style={styles.backButton}><Text style={styles.backText}>العودة للفيديوهات</Text></Pressable></View></ScreenContainer>;
@@ -1373,15 +1386,27 @@ export default function VideoPlayerScreen() {
     player.play();
     setIsPlaying(true);
   };
-  const cycleSpeed = () => {
-    const next = nextVideoPlaybackSpeed(speed);
+  const applyVideoSpeed = (nextSpeed: number) => {
+    const clamped = Math.round(Math.max(0.25, Math.min(4.0, nextSpeed)) * 100) / 100;
     try {
       player.preservesPitch = true;
-      player.playbackRate = next;
-      setSpeed(next);
+      player.playbackRate = clamped;
+      setSpeed(clamped);
       setSpeedHud(true);
     } catch {
       Alert.alert("تعذر تغيير السرعة", "لا يدعم هذا الفيديو تغيير السرعة حالياً.");
+    }
+  };
+  const cycleSpeed = () => {
+    applyVideoSpeed(nextVideoPlaybackSpeed(speed));
+  };
+  const selectAudioTrack = (track: AudioTrack) => {
+    try {
+      player.audioTrack = track;
+      setSelectedAudioTrackId(track.id);
+      setActionHudText(`المسار الصوتي: ${track.label || track.language || "مسار صوتي"}`);
+    } catch {
+      Alert.alert("تعذر تبديل الصوت", "لا يدعم الجهاز تبديل هذا المسار الصوتي حالياً.");
     }
   };
   const toggleMute = () => { const next = !muted; player.muted = next; setMuted(next); };
@@ -1473,9 +1498,11 @@ export default function VideoPlayerScreen() {
     { icon: "subtitles", label: "مسارات", active: Boolean(embeddedSubtitleId), onPress: () => setSubtitlePanelOpen(true) },
     { icon: "subtitles", label: "استيراد", onPress: () => void importSubtitleFile() },
     { icon: "bedtime", label: videoSleepMinutes ? `نوم ${videoSleepMinutes}د` : sleepOnVideoEnd ? "نوم: النهاية" : "مؤقت نوم", active: Boolean(videoSleepMinutes || sleepOnVideoEnd), onPress: () => setSleepModalOpen(true) },
+    { icon: "graphic-eq", label: "المعادل", onPress: () => router.push("/player/equalizer" as never) },
     { icon: "edit", label: "تحرير", onPress: () => router.push("/player/edit-video" as never) },
     { icon: "picture-in-picture-alt", label: "نافذة", onPress: () => void openPip() },
     { icon: "photo-camera", label: isCapturingFrame ? "يلتقط" : "لقطة", onPress: () => void captureFrame() },
+    { icon: "info-outline", label: "معلومات", active: infoModalOpen, onPress: () => setInfoModalOpen(true) },
   ];
   const showTool = (id: VideoToolId) => videoSettings.toolbarButtons.includes(id);
   const isLtrProgress = videoSettings.progressDirection === "ltr";
@@ -1802,6 +1829,25 @@ export default function VideoPlayerScreen() {
                 </View>
               </View>
 
+              {audioTracks.length > 0 ? (
+                <>
+                  <Text style={styles.subtitleMenuSection}>مسارات الصوت المضمّنة ({audioTracks.length})</Text>
+                  {audioTracks.map((track, idx) => {
+                    const activeAudio = (selectedAudioTrackId ?? player.audioTrack?.id) === track.id;
+                    return (
+                      <Pressable
+                        key={`audio-${track.id}-${idx}`}
+                        onPress={() => selectAudioTrack(track)}
+                        style={[styles.subtitleOption, activeAudio && styles.subtitleOptionActive]}
+                      >
+                        <Text style={[styles.subtitleOptionText, activeAudio && styles.subtitleOptionTextActive]}>
+                          {track.label || track.language || `مسار صوت ${idx + 1}`}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </>
+              ) : null}
               <Text style={styles.subtitleMenuSection}>مسارات الترجمة المضمّنة</Text>
               <Pressable onPress={() => selectEmbeddedSubtitle(null)} style={[styles.subtitleOption, embeddedSubtitleId === null && styles.subtitleOptionActive]}>
                 <Text style={[styles.subtitleOptionText, embeddedSubtitleId === null && styles.subtitleOptionTextActive]}>إيقاف الترجمة المضمنة</Text>
@@ -2003,8 +2049,8 @@ export default function VideoPlayerScreen() {
                   >
                     <MaterialIcons name="aspect-ratio" size={20} color={fitPanelOpen ? colors.background : colors.text} />
                   </Pressable>
-                  <Pressable onPress={cycleSpeed} style={[styles.quickIcon, { display: showTool("speed") ? "flex" : "none" }, { backgroundColor: videoSettings.toolbarButtonColor, borderColor: videoSettings.toolbarBorderColor }]}>
-                    <Text style={styles.quickSpeed}>{speed}×</Text>
+                  <Pressable onPress={() => setSpeedModalOpen(true)} onLongPress={cycleSpeed} style={[styles.quickIcon, { display: showTool("speed") ? "flex" : "none" }, { backgroundColor: videoSettings.toolbarButtonColor, borderColor: videoSettings.toolbarBorderColor }, speed !== 1 && styles.quickIconActive]} accessibilityLabel="سرعة التشغيل">
+                    <Text style={[styles.quickSpeed, speed !== 1 && { color: colors.background }]}>{speed}×</Text>
                   </Pressable>
                   <Pressable onPress={rotateVideo} style={[styles.quickIcon, { display: showTool("rotate") ? "flex" : "none" }, { backgroundColor: videoSettings.toolbarButtonColor, borderColor: videoSettings.toolbarBorderColor }, autoRotateEnabled && styles.quickIconActive]} accessibilityLabel={autoRotateEnabled ? "التدوير التلقائي مفعل" : "التدوير التلقائي متوقف"}>
                     <MaterialIcons name="screen-rotation" size={20} color={autoRotateEnabled ? colors.background : colors.text} />
@@ -2136,7 +2182,83 @@ export default function VideoPlayerScreen() {
         </Pressable>
       </Pressable>
     </Modal>
+
+    <Modal transparent animationType="fade" visible={speedModalOpen} onRequestClose={() => setSpeedModalOpen(false)}>
+      <Pressable onPress={() => setSpeedModalOpen(false)} style={sheetStyles.backdrop}>
+        <Pressable onPress={() => undefined} style={sheetStyles.sheet}>
+          <View style={sheetStyles.sheetHead}>
+            <MaterialIcons name="speed" size={24} color={colors.cyan} />
+            <View style={sheetStyles.headCopy}>
+              <Text style={sheetStyles.title}>سرعة التشغيل ({speed}×)</Text>
+              <Text style={sheetStyles.subtitle}>تحكم دقيق من 0.25× إلى 4.0× مع الحفاظ على نقاء الصوت</Text>
+            </View>
+          </View>
+          <View style={styles.speedStepRow}>
+            <Pressable onPress={() => applyVideoSpeed(speed - 0.05)} style={styles.speedStepBtn}>
+              <Text style={styles.speedStepBtnText}>-0.05×</Text>
+            </Pressable>
+            <Pressable onPress={() => applyVideoSpeed(1)} style={styles.speedResetBtn}>
+              <Text style={styles.speedResetText}>قياسي 1.0×</Text>
+            </Pressable>
+            <Pressable onPress={() => applyVideoSpeed(speed + 0.05)} style={styles.speedStepBtn}>
+              <Text style={styles.speedStepBtnText}>+0.05×</Text>
+            </Pressable>
+          </View>
+          <View style={styles.sleepGrid}>
+            {[0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4].map((rate) => (
+              <Pressable
+                key={rate}
+                onPress={() => {
+                  applyVideoSpeed(rate);
+                  setSpeedModalOpen(false);
+                }}
+                style={[styles.sleepOption, speed === rate && styles.sleepOptionActive]}
+              >
+                <Text style={[styles.sleepOptionText, speed === rate && styles.sleepOptionTextActive]}>{rate}×</Text>
+              </Pressable>
+            ))}
+          </View>
+          <Pressable onPress={() => setSpeedModalOpen(false)} style={sheetStyles.cancel}>
+            <Text style={sheetStyles.cancelText}>إغلاق</Text>
+          </Pressable>
+        </Pressable>
+      </Pressable>
+    </Modal>
+
+    <Modal transparent animationType="fade" visible={infoModalOpen} onRequestClose={() => setInfoModalOpen(false)}>
+      <Pressable onPress={() => setInfoModalOpen(false)} style={sheetStyles.backdrop}>
+        <Pressable onPress={() => undefined} style={sheetStyles.sheet}>
+          <View style={sheetStyles.sheetHead}>
+            <MaterialIcons name="info-outline" size={24} color={colors.cyan} />
+            <View style={sheetStyles.headCopy}>
+              <Text style={sheetStyles.title}>معلومات الفيديو</Text>
+              <Text numberOfLines={1} style={sheetStyles.subtitle}>{currentItem.title}</Text>
+            </View>
+          </View>
+          <View style={styles.infoList}>
+            <InfoRow label="المحرك" value="Media3 (ExoPlayer)" />
+            <InfoRow label="الدقة" value={player.videoTrack?.size ? `${player.videoTrack.size.width} × ${player.videoTrack.size.height}` : (player.availableVideoTracks[0]?.size ? `${player.availableVideoTracks[0].size.width} × ${player.availableVideoTracks[0].size.height}` : "تلقائي")} />
+            <InfoRow label="معدل البت" value={player.videoTrack?.bitrate ? `${Math.round(player.videoTrack.bitrate / 1000)} kbps` : "غير محدد"} />
+            <InfoRow label="المدة" value={formatDuration(playbackDuration || currentItem.duration)} />
+            <InfoRow label="مسارات الصوت" value={`${audioTracks.length || 1} مسار`} />
+            <InfoRow label="المصدر" value={currentItem.uri.startsWith("http") || currentItem.uri.startsWith("rtsp") ? "بث شبكي (Network Stream)" : currentItem.album} />
+          </View>
+          <Pressable onPress={() => setInfoModalOpen(false)} style={sheetStyles.cancel}>
+            <Text style={sheetStyles.cancelText}>إغلاق</Text>
+          </Pressable>
+        </Pressable>
+      </Pressable>
+    </Modal>
   </ScreenContainer>;
+}
+
+function InfoRow({ label, value }: { label: string; value: string }) {
+  return (
+    <View style={styles.infoRow}>
+      <Text numberOfLines={1} style={styles.infoValue}>{value}</Text>
+      <Text style={styles.infoLabel}>{label}</Text>
+    </View>
+  );
 }
 
 function TranslationSheet({ visible, item, selectedLanguage, onSelectLanguage, generating, onClose, onGenerate }: { visible: boolean; item: MediaItem; selectedLanguage: TranslationLanguage; onSelectLanguage: (language: TranslationLanguage) => void; generating: boolean; onClose: () => void; onGenerate: () => void }) {
@@ -2478,6 +2600,55 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: "800",
   },
+  speedStepRow: {
+    flexDirection: "row-reverse",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+    marginTop: 14,
+  },
+  speedStepBtn: {
+    flex: 1,
+    minHeight: 40,
+    borderRadius: 12,
+    backgroundColor: colors.surfaceAlt,
+    borderWidth: 1,
+    borderColor: colors.border,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  speedStepBtnText: { color: colors.text, fontSize: 13, fontWeight: "800" },
+  speedResetBtn: {
+    flex: 1.2,
+    minHeight: 40,
+    borderRadius: 12,
+    backgroundColor: "rgba(46, 197, 255, 0.16)",
+    borderWidth: 1,
+    borderColor: colors.cyan,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  speedResetText: { color: colors.cyan, fontSize: 13, fontWeight: "900" },
+  infoList: {
+    marginTop: 14,
+    borderRadius: 14,
+    backgroundColor: colors.background,
+    borderWidth: 1,
+    borderColor: colors.border,
+    overflow: "hidden",
+  },
+  infoRow: {
+    minHeight: 42,
+    paddingHorizontal: 14,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 12,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.border,
+  },
+  infoLabel: { color: colors.muted, fontSize: 12, fontWeight: "700" },
+  infoValue: { flex: 1, color: colors.text, fontSize: 12, fontWeight: "800", textAlign: "left" },
 });
 
 

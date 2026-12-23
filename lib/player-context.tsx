@@ -347,7 +347,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, [prepareAudioSession]);
 
   const setSpeed = useCallback((nextSpeed: number) => {
-    const safeSpeed = Math.max(0.5, Math.min(nextSpeed, 2));
+    const safeSpeed = Math.max(0.25, Math.min(nextSpeed, 3));
     playerRef.current?.setPlaybackRate(safeSpeed);
     setSpeedState(safeSpeed);
   }, []);

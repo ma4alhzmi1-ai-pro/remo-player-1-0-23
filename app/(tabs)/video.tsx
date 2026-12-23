@@ -5,6 +5,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Alert, BackHandler, FlatList, Image, Modal, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 
 import { Artwork, colors, EmptyState, formatDuration, MediaRow, ActivePlayingBadge } from "@/components/remo-ui";
+import { DuplicateCleanerModal } from "@/components/duplicate-cleaner-modal";
+import { NetworkStreamModal } from "@/components/network-stream-modal";
 import { SelectionToolbar } from "@/components/media-selection";
 import { ScreenContainer } from "@/components/screen-container";
 import { useLibrary } from "@/lib/library-context";
@@ -13,12 +15,13 @@ import { filterMediaItems, nextMediaSort, sortMediaItems, type MediaSort } from 
 import { usePlayer } from "@/lib/player-context";
 import type { MediaItem, Playlist } from "@/types/media";
 
-type VideoView = "grid" | "folders" | "playlists";
+type VideoView = "grid" | "list" | "folders" | "playlists";
 type Folder = MediaFolder;
 type VideoPlaylist = Playlist & { items: MediaItem[] };
 
 const views: { id: VideoView; label: string; icon: keyof typeof MaterialIcons.glyphMap }[] = [
   { id: "grid", label: "شبكة", icon: "grid-view" },
+  { id: "list", label: "قائمة", icon: "view-list" },
   { id: "folders", label: "مجلدات", icon: "folder" },
   { id: "playlists", label: "قوائم", icon: "queue-music" },
 ];
@@ -37,6 +40,8 @@ export default function VideoScreen() {
   const [playlistTarget, setPlaylistTarget] = useState<MediaItem | null>(null);
   const [newPlaylistName, setNewPlaylistName] = useState("");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [streamModalOpen, setStreamModalOpen] = useState(false);
+  const [cleanerModalOpen, setCleanerModalOpen] = useState(false);
 
   const videos = useMemo(() => sortMediaItems(items.filter((item) => item.mediaType === "video" && (!hideSecureFolder || !secureItemIds.includes(item.id))), sort), [items, sort, secureItemIds, hideSecureFolder]);
   const matchingVideos = useMemo(() => filterMediaItems(videos, query), [query, videos]);
@@ -106,7 +111,7 @@ export default function VideoScreen() {
     {selectedIds.size ? <SelectionToolbar count={selectedIds.size} onClose={() => setSelectedIds(new Set())} onShare={() => void shareSelected()} onDelete={deleteSelected} /> : null}
     <FlatList
       key={`video-${view}`}
-      data={(view === "grid" ? matchingVideos : view === "folders" ? folders : videoPlaylists) as (MediaItem | Folder | VideoPlaylist)[]}
+      data={(view === "grid" || view === "list" ? matchingVideos : view === "folders" ? folders : videoPlaylists) as (MediaItem | Folder | VideoPlaylist)[]}
       numColumns={view === "grid" ? 2 : 1}
       columnWrapperStyle={view === "grid" ? styles.gridRow : undefined}
       keyExtractor={(item) => "items" in item ? item.id : (item as MediaItem).id}
@@ -115,6 +120,11 @@ export default function VideoScreen() {
           const isCurrent = Boolean(currentItem && (currentItem.id === (item as MediaItem).id || currentItem.uri === (item as MediaItem).uri));
           const mediaItem = item as MediaItem;
           return <VideoCard item={mediaItem} isCurrent={isCurrent} isPlaying={isPlaying} selected={selectedIds.has(mediaItem.id)} selectionMode={selectedIds.size > 0} onPress={() => selectedIds.size ? toggleSelection(mediaItem.id) : void openVideo(mediaItem)} onLongPress={() => beginSelection(mediaItem.id)} onAddToPlaylist={() => setPlaylistTarget(mediaItem)} />;
+        }
+        if (view === "list") {
+          const mediaItem = item as MediaItem;
+          const isCurrent = Boolean(currentItem && (currentItem.id === mediaItem.id || currentItem.uri === mediaItem.uri));
+          return <MediaRow item={mediaItem} selected={selectedIds.has(mediaItem.id)} selectionMode={selectedIds.size > 0} isCurrent={isCurrent} isPlaying={isPlaying} onLongPress={() => beginSelection(mediaItem.id)} onPress={() => selectedIds.size ? toggleSelection(mediaItem.id) : void openVideo(mediaItem)} />;
         }
         if (view === "folders") {
           const folder = item as unknown as Folder;
@@ -130,18 +140,22 @@ export default function VideoScreen() {
           <Pressable onPress={goBack} style={styles.headerButton} accessibilityLabel="رجوع"><MaterialIcons name="arrow-forward" size={25} color={colors.text} /></Pressable>
           <Text style={styles.headerTitle}>الفيديو</Text>
           <View style={styles.headerActions}>
+            <Pressable onPress={() => setStreamModalOpen(true)} style={styles.headerButton} accessibilityLabel="بث رابط شبكي"><MaterialIcons name="wifi-tethering" size={21} color={colors.cyan} /></Pressable>
+            <Pressable onPress={() => setCleanerModalOpen(true)} style={styles.headerButton} accessibilityLabel="كاشف التكرارات"><MaterialIcons name="cleaning-services" size={20} color={colors.text} /></Pressable>
             <Pressable onPress={() => void refreshDeviceLibrary()} style={styles.headerButton} accessibilityLabel="فهرسة الفيديوهات"><MaterialIcons name={isRefreshing ? "sync" : "refresh"} size={22} color={colors.text} /></Pressable>
-            <Pressable onPress={() => void importFiles()} style={styles.headerButton} accessibilityLabel="استيراد فيديو"><MaterialIcons name="add-circle-outline" size={26} color={colors.text} /></Pressable>
+            <Pressable onPress={() => void importFiles()} style={styles.headerButton} accessibilityLabel="استيراد فيديو"><MaterialIcons name="add-circle-outline" size={25} color={colors.text} /></Pressable>
           </View>
         </View>
         <View style={styles.search}><MaterialIcons name="search" size={21} color={colors.muted} /><TextInput value={query} onChangeText={setQuery} placeholder="ابحث في فيديوهاتك" placeholderTextColor={colors.muted} style={styles.searchInput} textAlign="right" returnKeyType="search" /></View>
         <View style={styles.viewTabs}>{views.map((option) => <Pressable key={option.id} onPress={() => setView(option.id)} style={[styles.viewTab, view === option.id && styles.viewTabActive]}><MaterialIcons name={option.icon} size={18} color={view === option.id ? colors.background : colors.muted} /><Text style={[styles.viewTabText, view === option.id && styles.viewTabTextActive]}>{option.label}</Text></Pressable>)}</View>
-        <View style={styles.libraryLine}><Text style={styles.libraryCount}>{view === "grid" ? `${matchingVideos.length} مقطع` : view === "folders" ? `${folders.length} مجلدات` : `${videoPlaylists.length} قوائم فيديو`}</Text><Pressable onPress={() => setSort((current) => nextMediaSort(current))} style={styles.sortButton} accessibilityLabel="تغيير ترتيب الفيديوهات"><MaterialIcons name="sort" size={17} color={colors.cyan} /><Text style={styles.sortText}>{sort === "recent" ? "الأحدث" : sort === "title" ? "العنوان" : "المدة"}</Text></Pressable><Text style={styles.libraryHint}>مكتبتك المحلية</Text></View>
+        <View style={styles.libraryLine}><Text style={styles.libraryCount}>{view === "grid" || view === "list" ? `${matchingVideos.length} مقطع` : view === "folders" ? `${folders.length} مجلدات` : `${videoPlaylists.length} قوائم فيديو`}</Text><Pressable onPress={() => setSort((current) => nextMediaSort(current))} style={styles.sortButton} accessibilityLabel="تغيير ترتيب الفيديوهات"><MaterialIcons name="sort" size={17} color={colors.cyan} /><Text style={styles.sortText}>{sort === "recent" ? "الأحدث" : sort === "title" ? "العنوان" : "المدة"}</Text></Pressable><Text style={styles.libraryHint}>مكتبتك المحلية</Text></View>
       </>}
       ListEmptyComponent={<EmptyState icon={view === "folders" ? "folder" : view === "playlists" ? "queue-music" : "video-library"} title={query ? "لا توجد نتائج مطابقة" : view === "playlists" ? "لا توجد قوائم فيديو" : "لا توجد فيديوهات هنا"} description={query ? "جرّب كلمة أخرى أو امسح البحث للعودة إلى مكتبتك كاملة." : view === "playlists" ? "أضف مقطعاً إلى قائمة من زر القائمة على بطاقة الفيديو." : "استورد مقاطعك أو افحص مكتبة الجهاز لتظهر هنا."} actionLabel={query || view === "playlists" ? undefined : isRefreshing ? "جارِ الفهرسة..." : "فهرسة الفيديوهات"} onAction={query || view === "playlists" ? undefined : () => void refreshDeviceLibrary()} />}
       contentContainerStyle={[styles.list, view === "grid" && styles.gridList]}
     />
     <PlaylistPicker visible={Boolean(playlistTarget)} playlists={playlists} name={newPlaylistName} onNameChange={setNewPlaylistName} onChoose={(id) => void addToPlaylist(id)} onCreate={() => void createVideoPlaylist()} onClose={() => { setPlaylistTarget(null); setNewPlaylistName(""); }} />
+    <NetworkStreamModal visible={streamModalOpen} onClose={() => setStreamModalOpen(false)} />
+    <DuplicateCleanerModal visible={cleanerModalOpen} onClose={() => setCleanerModalOpen(false)} />
   </ScreenContainer>;
 }
 
