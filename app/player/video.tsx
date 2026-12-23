@@ -9,6 +9,7 @@ import * as Sharing from "expo-sharing";
 import * as VideoThumbnails from "expo-video-thumbnails";
 import { StatusBar } from "expo-status-bar";
 import { LibVlcPlayerView, type LibVlcPlayerViewRef, type MediaInfo as LibVlcMediaInfo, type MediaTracks as LibVlcMediaTracks } from "expo-libvlc-player";
+import { CastButton, useRemoteMediaClient } from "react-native-google-cast";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Alert, Animated, AppState, BackHandler, Modal, PanResponder, Platform, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions, type ViewStyle } from "react-native";
 import { isPictureInPictureSupported, VideoView, type AudioTrack, type SubtitleTrack } from "expo-video";
@@ -46,6 +47,33 @@ import type { MediaItem } from "@/types/media";
 
 type DisplayMode = "auto" | "cinematic" | "hdr" | "quality";
 type TranslationLanguage = "العربية" | "English" | "Français" | "Español" | "Türkçe";
+
+function NetworkCastButton({ uri, title, duration }: { uri: string; title: string; duration?: number }) {
+  const client = useRemoteMediaClient();
+  const isNetworkUri = /^https?:\/\//i.test(uri);
+  const contentType = useMemo(() => {
+    const extension = uri.split("?")[0].split(".").pop()?.toLowerCase();
+    if (extension === "webm") return "video/webm";
+    if (extension === "m3u8") return "application/x-mpegurl";
+    if (extension === "mpd") return "application/dash+xml";
+    return "video/mp4";
+  }, [uri]);
+
+  useEffect(() => {
+    if (!client || !isNetworkUri) return;
+    void client.loadMedia({
+      mediaInfo: {
+        contentUrl: uri,
+        contentType,
+        streamDuration: duration && duration > 0 ? duration : undefined,
+        metadata: { type: "movie", title },
+      },
+    });
+  }, [client, contentType, duration, isNetworkUri, title, uri]);
+
+  if (Platform.OS === "web" || !isNetworkUri) return null;
+  return <CastButton style={styles.castButton} accessibilityLabel="تشغيل الفيديو على Chromecast" />;
+}
 
 const displayModes: { id: DisplayMode; label: string }[] = [
   { id: "auto", label: "تلقائي" },
@@ -2218,6 +2246,9 @@ export default function VideoPlayerScreen() {
                   <Pressable onPress={toggleBackgroundAudio} style={[styles.quickIcon, { display: showTool("background") ? "flex" : "none" }, { backgroundColor: videoSettings.toolbarButtonColor, borderColor: videoSettings.toolbarBorderColor }, backgroundPlaybackEnabled && styles.quickIconActive]} accessibilityLabel={backgroundPlaybackEnabled ? "تشغيل الفيديو كصوت بالخلفية: مفعل" : "تشغيل الفيديو بالخلفية: معطل"}>
                     <MaterialIcons name="headset" size={20} color={backgroundPlaybackEnabled ? colors.background : colors.text} />
                   </Pressable>
+                  <View style={[styles.quickIcon, { display: showTool("cast") ? "flex" : "none", backgroundColor: videoSettings.toolbarButtonColor, borderColor: videoSettings.toolbarBorderColor }]} accessibilityLabel="Chromecast">
+                    <NetworkCastButton uri={currentItem.uri} title={currentItem.title} duration={currentItem.duration} />
+                  </View>
                   {topActions.map((action) => (
                     <Pressable key={action.label} onPress={action.onPress} style={({ pressed }) => [styles.topAction, { backgroundColor: videoSettings.toolbarButtonColor, borderColor: videoSettings.toolbarBorderColor }, action.active && styles.topActionActive, pressed && styles.dimmed]}>
                       <MaterialIcons name={action.icon} size={17} color={action.active ? colors.background : colors.text} />
@@ -2605,6 +2636,7 @@ const styles = StyleSheet.create({
   quickIconsScroll: { height: 46, marginTop: 0, flexGrow: 0, flexShrink: 0 },
   quickIcons: { minHeight: 42, height: 42, flexDirection: "row", alignItems: "center", justifyContent: "flex-start", gap: 6, paddingHorizontal: 1 },
   quickIcon: { width: 32, height: 32, borderRadius: 10, backgroundColor: "rgba(8,17,31,0.79)", borderWidth: 1, borderColor: "rgba(255,255,255,0.11)", alignItems: "center", justifyContent: "center" },
+  castButton: { width: 23, height: 23, tintColor: colors.text },
   quickIconActive: { backgroundColor: colors.cyan, borderColor: colors.cyan },
   quickSpeed: { color: colors.text, fontSize: 10, fontWeight: "900" },
   resetAb: { alignSelf: "center", marginTop: 14, paddingHorizontal: 13, minHeight: 38, borderRadius: 13, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, flexDirection: "row-reverse", alignItems: "center", gap: 5 },

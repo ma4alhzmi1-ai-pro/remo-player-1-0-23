@@ -136,6 +136,14 @@ const config: ExpoConfig = {
       },
     ],
     [
+      "react-native-google-cast",
+      {
+        androidReceiverAppId: "CC1AD845",
+        androidPlayServicesCastFrameworkVersion: "22.1.0",
+        expandedController: true,
+      },
+    ],
+    [
       "expo-splash-screen",
       {
         image: "./assets/images/splash-icon.png",

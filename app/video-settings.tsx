@@ -29,6 +29,7 @@ const TOOL_LABELS: Record<VideoToolId, string> = {
   next: "التالي",
   forward: "التقديم السريع",
   background: "التشغيل بالخلفية",
+  cast: "Chromecast للروابط الشبكية",
   display: "نسبة العرض",
   speed: "سرعة التشغيل",
   rotate: "التدوير",

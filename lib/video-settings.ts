@@ -16,6 +16,7 @@ export const VIDEO_TOOL_IDS = [
   "next",
   "forward",
   "background",
+  "cast",
   "display",
   "speed",
   "rotate",
