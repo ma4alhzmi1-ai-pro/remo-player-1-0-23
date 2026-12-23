@@ -131,7 +131,7 @@ jobs:
         env:
           GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx6144m -XX:MaxMetaspaceSize=1024m"
           _JAVA_OPTIONS: "-Xmx6144m"
-        run: ./gradlew app:assembleRelease --no-daemon --stacktrace
+        run: ./gradlew app:assembleRelease app:bundleRelease --no-daemon --stacktrace
 
       - name: Verify media playback background permissions
         working-directory: android
@@ -150,12 +150,15 @@ jobs:
       - name: Verify embedded JavaScript bundle
         run: |
           unzip -l android/app/build/outputs/apk/release/app-release.apk | grep -E 'assets/index\.android\.(bundle|hbc)'
+          unzip -l android/app/build/outputs/bundle/release/app-release.aab | grep -E 'base/assets/index\.android\.(bundle|hbc)'
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: REMO-PLAYER-v1.0.78-Full-APK
-          path: android/app/build/outputs/apk/release/app-release.apk
+          path: |
+            android/app/build/outputs/apk/release/app-release.apk
+            android/app/build/outputs/bundle/release/app-release.aab
           if-no-files-found: error
           retention-days: 14
 
@@ -191,21 +194,26 @@ jobs:
           version_code=$(node -e "const s=require('fs').readFileSync('app.config.ts','utf8'); const m=s.match(/versionCode:\s*(\d+)/); if(!m) process.exit(1); process.stdout.write(m[1])")
           tag="v${version}"
           apk="$(find release -type f -name '*.apk' | head -n 1)"
+          aab="$(find release -type f -name '*.aab' | head -n 1)"
           test -n "$apk"
+          test -n "$aab"
           asset_name="REMO-PLAYER-${version}.apk"
+          aab_asset_name="REMO-PLAYER-${version}.aab"
           digest=$(sha256sum "$apk" | awk '{print $1}')
           release_url="https://github.com/${RELEASE_REPOSITORY}/releases/tag/${tag}"
           apk_url="https://github.com/${RELEASE_REPOSITORY}/releases/download/${tag}/${asset_name}"
+          aab_url="https://github.com/${RELEASE_REPOSITORY}/releases/download/${tag}/${aab_asset_name}"
           export VERSION="$version"
           export VERSION_CODE="$version_code"
           export RELEASE_URL="$release_url"
           export APK_URL="$apk_url"
+          export AAB_URL="$aab_url"
           export DIGEST="$digest"
 
           if gh release view "$tag" --repo "$RELEASE_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$tag" "$apk#$asset_name" --repo "$RELEASE_REPOSITORY" --clobber
+            gh release upload "$tag" "$apk#$asset_name" "$aab#$aab_asset_name" --repo "$RELEASE_REPOSITORY" --clobber
           else
-            gh release create "$tag" "$apk#$asset_name" --repo "$RELEASE_REPOSITORY" --title "REMO PLAYER ${version}" --notes "إصدار مستقل مبني ومتحقق منه عبر GitHub Actions."
+            gh release create "$tag" "$apk#$asset_name" "$aab#$aab_asset_name" --repo "$RELEASE_REPOSITORY" --title "REMO PLAYER ${version}" --notes "إصدار مستقل مبني ومتحقق منه عبر GitHub Actions."
           fi
 
           node - <<'NODE'
@@ -218,6 +226,7 @@ jobs:
             publishedAt: new Date().toISOString(),
             releaseUrl: process.env.RELEASE_URL,
             apkUrl: process.env.APK_URL,
+            aabUrl: process.env.AAB_URL,
             sha256: process.env.DIGEST,
             notes: 'إصدار مستقل مبني ومتحقق منه عبر GitHub Actions.'
           };

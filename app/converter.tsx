@@ -79,7 +79,9 @@ export default function ConverterScreen() {
     try {
       const result = await DocumentPicker.getDocumentAsync({
         type: ["video/*", "*/*"],
-        copyToCacheDirectory: true,
+        // Keep the provider URI; copying a large source video into the app
+        // cache would temporarily double its storage footprint.
+        copyToCacheDirectory: false,
       });
 
       if (result.canceled || !result.assets || result.assets.length === 0) return;
