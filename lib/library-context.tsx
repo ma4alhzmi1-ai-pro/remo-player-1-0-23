@@ -8,6 +8,7 @@ import { Alert, AppState, Platform } from "react-native";
 
 import { cleanOrphanedCacheFiles } from "@/lib/cache-cleaner";
 import { inferMediaKind, mergeMediaItems, parseArtistAndTitle } from "@/lib/media-utils";
+import { computeDeviceLibrarySignature, reconcileDeviceLibraryItems, type DeviceAssetSnapshot } from "@/lib/media-library-sync";
 import { resolveAudioThumbnail } from "@/lib/audio-artwork";
 import { createPlaylistBackup, mergeRestoredPlaylists, parsePlaylistBackup } from "@/lib/playlist-backup";
 import { PLAYLIST_TEMPLATES, playlistTemplateItems, type PlaylistTemplateId } from "@/lib/playlist-templates";
@@ -57,7 +58,7 @@ type LibraryContextValue = {
   playlists: Playlist[];
   isReady: boolean;
   isRefreshing: boolean;
-  refreshDeviceLibrary: () => Promise<boolean>;
+  refreshDeviceLibrary: (options?: { silent?: boolean; force?: boolean }) => Promise<boolean>;
   importFiles: () => Promise<void>;
   importSecureFiles: () => Promise<number>;
   secureItemIds: string[];
@@ -129,6 +130,9 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   const [hasSecurePin, setHasSecurePin] = useState(false);
   const refreshInFlightRef = useRef<Promise<boolean> | null>(null);
   const refreshGenerationRef = useRef(0);
+  const itemsRef = useRef<MediaItem[]>(items);
+  const lastSignatureRef = useRef<string>("");
+  itemsRef.current = items;
 
   useEffect(() => {
     const hydrate = async () => {
@@ -166,83 +170,176 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     if (isReady) void SecureStore.setItemAsync(SECURE_ITEMS_KEY, JSON.stringify(secureItemIds));
   }, [isReady, secureItemIds]);
 
-  const refreshDeviceLibrary = useCallback(async () => {
-    if (refreshInFlightRef.current) return refreshInFlightRef.current;
+  const refreshDeviceLibrary = useCallback(async (options: { silent?: boolean; force?: boolean } = {}) => {
+    if (refreshInFlightRef.current) {
+      if (!options.force) return refreshInFlightRef.current;
+      await refreshInFlightRef.current.catch(() => false);
+    }
     const generation = ++refreshGenerationRef.current;
+    const silent = Boolean(options.silent);
+    const force = Boolean(options.force);
     const task = (async () => {
       const MediaLibrary = getMediaLibrary();
       if (!MediaLibrary) return false;
-      setIsRefreshing(true);
+      if (!silent) setIsRefreshing(true);
       try {
         let permission = await MediaLibrary.getPermissionsAsync(false, ["audio", "video"]);
-        if (!permission.granted) permission = await MediaLibrary.requestPermissionsAsync(false, ["audio", "video"]);
+        if (!permission.granted) {
+          if (silent) return false;
+          permission = await MediaLibrary.requestPermissionsAsync(false, ["audio", "video"]);
+        }
         if (!permission.granted) return false;
 
-      const getAllAssets = async (mediaType: "audio" | "video") => {
-        const collected: Awaited<ReturnType<typeof MediaLibrary.getAssetsAsync>>["assets"] = [];
-        let after: string | undefined;
-        let hasNextPage = true;
-        while (hasNextPage) {
-          const page = await MediaLibrary.getAssetsAsync({
-            first: 200,
-            after,
-            mediaType,
-            sortBy: [[MediaLibrary.SortBy.modificationTime, false]],
-          });
-          collected.push(...page.assets);
-          after = page.endCursor;
-          hasNextPage = page.hasNextPage && Boolean(page.endCursor);
-        }
-        return collected;
-      };
-
-      const [audioAssets, videoAssets] = await Promise.all([
-        getAllAssets(MediaLibrary.MediaType.audio),
-        getAllAssets(MediaLibrary.MediaType.video),
-      ]);
-
-      const asMediaItem = async (asset: (typeof audioAssets)[number], enrich = true): Promise<MediaItem> => {
-        const parsed = parseArtistAndTitle(asset.filename);
-        const isVideo = asset.mediaType === "video";
-        let uri = asset.uri;
-        if (enrich) try {
-          const info = await MediaLibrary.getAssetInfoAsync(asset);
-          uri = info.localUri ?? asset.uri;
-        } catch {
-          uri = asset.uri;
-        }
-        return {
-          id: `device:${asset.id}`,
-          title: parsed.title,
-          artist: isVideo ? "فيديو محلي" : parsed.artist,
-          album: isVideo ? "مقاطع الفيديو" : "الموسيقى المحلية",
-          uri,
-          duration: Math.max(0, asset.duration ?? 0),
-          mediaType: isVideo ? "video" : "audio",
-          addedAt: asset.modificationTime || asset.creationTime || Date.now(),
-          thumbnailUri: !enrich ? undefined : isVideo
-            ? await createVideoThumbnail(uri, asset.duration ?? 0)
-            : await resolveAudioThumbnail(asset.id, uri),
+        const getAllAssets = async (mediaType: "audio" | "video") => {
+          const collected: Awaited<ReturnType<typeof MediaLibrary.getAssetsAsync>>["assets"] = [];
+          let after: string | undefined;
+          let hasNextPage = true;
+          while (hasNextPage) {
+            const page = await MediaLibrary.getAssetsAsync({
+              first: 250,
+              after,
+              mediaType,
+              sortBy: [[MediaLibrary.SortBy.modificationTime, false]],
+            });
+            collected.push(...page.assets);
+            after = page.endCursor;
+            hasNextPage = page.hasNextPage && Boolean(page.endCursor);
+          }
+          return collected;
         };
-      };
 
-        const allAssets = [...audioAssets, ...videoAssets];
-        const immediateItems = await mapWithConcurrency(allAssets, (asset) => asMediaItem(asset, false), 12);
-        // Publish the index before thumbnail and localUri enrichment so a newly
-        // added file is playable immediately instead of waiting on every asset.
-        setItems((current) => mergeMediaItems(current.filter((item) => !item.id.startsWith("device:")), immediateItems));
-        void mapWithConcurrency(allAssets, asMediaItem, 4).then((enriched) => {
-          if (generation !== refreshGenerationRef.current) return;
-          setItems((current) => {
-            const byId = new Map(enriched.map((item) => [item.id, item]));
-            return current.map((item) => byId.has(item.id) ? { ...item, ...byId.get(item.id) } : item);
-          });
+        const [audioAssets, videoAssets, deviceAlbums] = await Promise.all([
+          getAllAssets(MediaLibrary.MediaType.audio),
+          getAllAssets(MediaLibrary.MediaType.video),
+          MediaLibrary.getAlbumsAsync({ includeSmartAlbums: false }).catch(() => []),
+        ]);
+
+        const albumTitleById = new Map<string, string>();
+        for (const album of deviceAlbums) {
+          if (album?.id && album?.title) albumTitleById.set(album.id, album.title);
+        }
+
+        // Check if any locally imported/vaulted files were moved/deleted externally.
+        const removedLocalIds: string[] = [];
+        for (const existing of itemsRef.current) {
+          if ((existing.id.startsWith("import:") || existing.id.startsWith("secure:")) && existing.uri.startsWith("file://")) {
+            try {
+              if (!new File(existing.uri).exists) removedLocalIds.push(existing.id);
+            } catch {
+              // ignore unresolvable custom URIs
+            }
+          }
+        }
+
+        const snapshots: DeviceAssetSnapshot[] = [...audioAssets, ...videoAssets].map((asset) => {
+          const albumId = (asset as { albumId?: string }).albumId;
+          return {
+            id: asset.id,
+            filename: asset.filename,
+            mediaType: asset.mediaType === "video" ? "video" : "audio",
+            uri: asset.uri,
+            duration: asset.duration,
+            modificationTime: asset.modificationTime,
+            creationTime: asset.creationTime,
+            albumId,
+            albumTitle: albumId ? albumTitleById.get(albumId) : undefined,
+          };
         });
+
+        const nextSignature = computeDeviceLibrarySignature(snapshots, removedLocalIds);
+        const hasMissingLocalUris = itemsRef.current.some((item) => item.id.startsWith("device:") && item.uri.startsWith("content://"));
+        if (!force && nextSignature === lastSignatureRef.current && !hasMissingLocalUris && removedLocalIds.length === 0) {
+          return true;
+        }
+        lastSignatureRef.current = nextSignature;
+
+        const assetById = new Map([...audioAssets, ...videoAssets].map((asset) => [asset.id, asset]));
+        const reconciled = reconcileDeviceLibraryItems(itemsRef.current, snapshots, {
+          removedLocalIds,
+          forceLocalUriRefresh: force,
+        });
+
+        // Resolve localUri immediately for newly added or moved assets so folder grouping is exact right away.
+        const resolvedInfoById = new Map<string, string>();
+        if (reconciled.assetsNeedingInfo.length > 0) {
+          const infoTargets = reconciled.assetsNeedingInfo.slice(0, force ? 120 : 60);
+          await mapWithConcurrency(infoTargets, async (snap) => {
+            const rawAsset = assetById.get(snap.id);
+            if (!rawAsset) return;
+            try {
+              const info = await MediaLibrary.getAssetInfoAsync(rawAsset);
+              if (info.localUri) resolvedInfoById.set(`device:${snap.id}`, info.localUri);
+            } catch {
+              // keep original uri
+            }
+          }, 8);
+        }
+
+        const immediateMerged = reconciled.items.map((item) => {
+          const resolvedUri = resolvedInfoById.get(item.id);
+          return resolvedUri ? { ...item, uri: resolvedUri } : item;
+        });
+
+        setItems(immediateMerged);
+
+        // Background enrichment ONLY for remaining localUris + missing thumbnails (never re-runs for unchanged files!)
+        const remainingInfoAssets = reconciled.assetsNeedingInfo.filter((snap) => !resolvedInfoById.has(`device:${snap.id}`));
+        const thumbIds = new Set(reconciled.assetsNeedingThumbnail.map((snap) => `device:${snap.id}`));
+        if (remainingInfoAssets.length > 0 || thumbIds.size > 0) {
+          const itemLookup = new Map(immediateMerged.map((item) => [item.id, item]));
+          const targets = Array.from(new Set([
+            ...remainingInfoAssets.map((snap) => `device:${snap.id}`),
+            ...thumbIds,
+          ]));
+          void mapWithConcurrency(targets, async (deviceId) => {
+            if (generation !== refreshGenerationRef.current) return null;
+            const currentEntry = itemLookup.get(deviceId);
+            const rawAsset = assetById.get(deviceId.slice("device:".length));
+            if (!currentEntry || !rawAsset) return null;
+            let nextUri = currentEntry.uri;
+            if (nextUri.startsWith("content://") || remainingInfoAssets.some((s) => `device:${s.id}` === deviceId)) {
+              try {
+                const info = await MediaLibrary.getAssetInfoAsync(rawAsset);
+                if (info.localUri) nextUri = info.localUri;
+              } catch {
+                // ignore
+              }
+            }
+            let nextThumb = currentEntry.thumbnailUri;
+            if (!nextThumb) {
+              nextThumb = currentEntry.mediaType === "video"
+                ? await createVideoThumbnail(nextUri, currentEntry.duration)
+                : await resolveAudioThumbnail(rawAsset.id, nextUri);
+            }
+            if (nextUri === currentEntry.uri && nextThumb === currentEntry.thumbnailUri) return null;
+            return { id: deviceId, uri: nextUri, thumbnailUri: nextThumb };
+          }, 4).then((updates) => {
+            if (generation !== refreshGenerationRef.current) return;
+            const patchMap = new Map(
+              updates
+                .filter((u): u is { id: string; uri: string; thumbnailUri: string | undefined } => Boolean(u))
+                .map((u) => [u.id, u])
+            );
+            if (patchMap.size === 0) return;
+            setItems((current) =>
+              current.map((item) => {
+                const patch = patchMap.get(item.id);
+                if (!patch) return item;
+                return {
+                  ...item,
+                  uri: patch.uri,
+                  thumbnailUri: patch.thumbnailUri ?? item.thumbnailUri,
+                };
+              })
+            );
+          });
+        }
+
         return true;
       } catch {
         return false;
       } finally {
-        setIsRefreshing(false);
+        if (!silent) setIsRefreshing(false);
         refreshInFlightRef.current = null;
       }
     })();
@@ -253,18 +350,23 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!isReady || Platform.OS === "web") return;
     const MediaLibrary = getMediaLibrary();
-    const refreshWhenActive = () => {
-      if (AppState.currentState === "active") void refreshDeviceLibrary();
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const triggerLiveSync = (forceLocalUri = false) => {
+      if (AppState.currentState !== "active") return;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        void refreshDeviceLibrary({ silent: true, force: forceLocalUri });
+      }, forceLocalUri ? 200 : 120);
     };
-    refreshWhenActive();
+
+    void refreshDeviceLibrary({ silent: itemsRef.current.length > 0 });
     const subscription = AppState.addEventListener("change", (state) => {
-      if (state === "active") void refreshDeviceLibrary();
+      if (state === "active") triggerLiveSync(true);
     });
-    const mediaSubscription = MediaLibrary?.addListener?.(() => refreshWhenActive());
-    // MediaLibrary has no reliable cross-device file watcher on all Android
-    // versions. A light active-app poll catches add/delete/move operations.
-    const interval = setInterval(refreshWhenActive, 4_000);
+    const mediaSubscription = MediaLibrary?.addListener?.(() => triggerLiveSync(true));
+    const interval = setInterval(() => triggerLiveSync(false), 2_500);
     return () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
       subscription.remove();
       mediaSubscription?.remove();
       clearInterval(interval);

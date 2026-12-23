@@ -1,6 +1,7 @@
 import MaterialIcons from "@expo/vector-icons/MaterialIcons";
 import { useRouter } from "expo-router";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useFocusEffect } from "@react-navigation/native";
 import { Alert, Image, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { DuplicateCleanerModal } from "@/components/duplicate-cleaner-modal";
 import { NetworkStreamModal } from "@/components/network-stream-modal";
@@ -23,8 +24,13 @@ export default function HomeScreen() {
   const audioCount = useMemo(() => items.filter((item) => item.mediaType === "audio").length, [items]);
   const videoCount = useMemo(() => items.filter((item) => item.mediaType === "video").length, [items]);
 
-  const openItem = async (item: (typeof items)[number]) => {
-    await playItem(item, items.filter((candidate) => candidate.mediaType === item.mediaType));
+  useFocusEffect(
+    useCallback(() => {
+      void refreshDeviceLibrary({ silent: true });
+    }, [refreshDeviceLibrary])
+  );
+  const openItem = (item: (typeof items)[number]) => {
+    void playItem(item, items.filter((candidate) => candidate.mediaType === item.mediaType));
     router.push(item.mediaType === "video" ? ("/player/video" as never) : ("/player/audio" as never));
   };
 

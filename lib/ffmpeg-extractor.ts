@@ -474,3 +474,66 @@ export async function clearExtractionCache(): Promise<void> {
     // ignore
   }
 }
+
+export function getUpscaledCacheUri(sourceUri: string): string {
+  const baseDir = getFileSystem().cacheDirectory || getFileSystem().documentDirectory || "";
+  const hash = stableUriHash(`upscale:${sourceUri}`);
+  return `${baseDir}remo-extracted-hd-${hash}.mp4`;
+}
+
+/**
+ * Upscales low-resolution video (e.g. 144p / 240p / 360p) to crisp 720p via Lanczos + unsharp
+ * when FFmpegKit native module is linked, storing output in the bounded extraction cache.
+ */
+export async function upscaleLowResVideoWithFfmpeg(
+  sourceUri: string,
+  options: ExtractionOptions = {}
+): Promise<ExtractionResult> {
+  const outputUri = getUpscaledCacheUri(sourceUri);
+  try {
+    const existing = await getFileSystem().getInfoAsync(outputUri);
+    if (existing.exists && (existing.size ?? 0) > 1024) {
+      return { success: true, outputUri, isCached: true, strategyUsed: "transcode" };
+    }
+  } catch {
+    // proceed
+  }
+
+  let FFmpegKit: any = null;
+  let ReturnCode: any = null;
+  try {
+    const mod = require("ffmpeg-kit-react-native");
+    FFmpegKit = mod.FFmpegKit;
+    ReturnCode = mod.ReturnCode;
+  } catch {
+    return {
+      success: false,
+      outputUri,
+      isCached: false,
+      strategyUsed: "direct",
+      error: "محرك FFmpegKit غير مدمج للترميز الثقيل؛ تم تطبيق تحسين الوضوح الفوري داخل المشغل.",
+    };
+  }
+
+  if (!FFmpegKit || !ReturnCode) {
+    return { success: false, outputUri, isCached: false, strategyUsed: "direct" };
+  }
+
+  options.onProgress?.({ percent: 10, stage: "جارٍ رفع دقة الفيديو الضعيف إلى 720p HD..." });
+  const inputPath = sourceUri.replace(/^file:\/\//, "");
+  const outputPath = outputUri.replace(/^file:\/\//, "");
+  const cmd = `-y -i "${inputPath}" -vf "scale=-2:720:flags=lanczos,unsharp=5:5:0.85:3:3:0.4,eq=contrast=1.04:saturation=1.06" -c:v libx264 -preset veryfast -crf 21 -c:a copy -movflags +faststart "${outputPath}"`;
+
+  try {
+    const session = await FFmpegKit.execute(cmd);
+    const rc = await session.getReturnCode();
+    if (ReturnCode.isSuccess(rc)) {
+      void enforceExtractionCacheLimit(outputUri);
+      options.onProgress?.({ percent: 100, stage: "تمت ترقية الدقة إلى 720p HD!" });
+      return { success: true, outputUri, isCached: false, strategyUsed: "transcode" };
+    }
+  } catch {
+    // fallback cleanly
+  }
+  return { success: false, outputUri, isCached: false, strategyUsed: "direct" };
+}

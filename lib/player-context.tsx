@@ -4,6 +4,7 @@ import { Alert, AppState, Platform } from "react-native";
 import { useVideoPlayer, type VideoPlayer } from "expo-video";
 
 import { savePlaybackMemory } from "@/lib/playback-memory";
+import { loadVideoSettings } from "@/lib/video-settings";
 import { loadEqualizerSettings } from "@/lib/equalizer-storage";
 import { resolveMediaSessionPolicy } from "@/lib/media-session-policy";
 import { applyNativeAudioEffects } from "@/lib/native-audio-controls";
@@ -113,6 +114,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, [repeatMode]);
 
   useEffect(() => {
+    void loadVideoSettings();
     return () => {
       statusSubscriptionRef.current?.remove();
       playerRef.current?.remove();
@@ -195,33 +197,38 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const playItem = useCallback(async (item: MediaItem, sourceQueue?: MediaItem[]) => {
     const requestSerial = ++playRequestSerialRef.current;
     const queue = buildPlaybackQueue(item, sourceQueue, items);
+    currentItemRef.current = item;
+    setCurrentItem(item);
     setPlaybackQueue(queue);
+    setMiniPlayerVisible(false);
+    setCurrentTime(0);
+    setDuration(item.duration);
+
     if (item.mediaType === "video") {
       try {
         releaseAudioPlayer();
-        releaseVideoPlayer();
-        setMiniPlayerVisible(false);
-        // خيار المستخدم يقرر الإيقاف عند انتقال التطبيق للخلفية، لكن جلسة
-        // الصوت نفسها يجب أن تبقى مهيأة حتى لا يوقف Android المشغل قسراً.
-        await prepareAudioSession(true);
-        if (requestSerial !== playRequestSerialRef.current) return;
-        currentItemRef.current = item;
-        setCurrentItem(item);
-        setCurrentTime(0);
-        setDuration(item.duration);
+        setVideoBackgroundUri(null);
+        try {
+          videoPlayer.pause();
+        } catch {
+          // ignore
+        }
         setIsPlaying(false);
+        // خيار المستخدم يقرر الإيقاف عند انتقال التطبيق للخلفية، لكن جلسة
+        // الصوت نفسها يجب أن تبقى مهيأة بدون حجب الانتقال الفوري لشاشة الفيديو.
+        void prepareAudioSession(true);
       } catch {
         Alert.alert("تعذّر تشغيل الفيديو", "تحقق من أن الفيديو ما زال متاحاً على جهازك ثم حاول مرة أخرى.");
       }
       return;
     }
+
     try {
       const audioSession = resolveMediaSessionPolicy("audio");
       releaseVideoPlayer();
-      setMiniPlayerVisible(false);
-      await prepareAudioSession(audioSession.allowBackgroundPlayback);
-      if (requestSerial !== playRequestSerialRef.current) return;
+      const sessionPromise = prepareAudioSession(audioSession.allowBackgroundPlayback);
       let player = playerRef.current;
+      const isNewPlayer = !player;
       if (!player) {
         player = createAudioPlayer({ uri: item.uri }, { updateInterval: 100, keepAudioSessionActive: true });
         playerRef.current = player;
@@ -230,33 +237,25 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         player.replace({ uri: item.uri });
       }
       if (requestSerial !== playRequestSerialRef.current) return;
-      // لا تُفعّل هذه الجلسة للفيديو. وجودها للموسيقى فقط هو ما يبقي الصوت
-      // عاملاً في الخلفية ويعرض بيانات المسار في شاشة القفل عند الخروج من التطبيق.
       if (audioSession.enableLockScreenControls) {
         player.setActiveForLockScreen(true, getLockScreenMetadata(item), lockScreenOptions);
       }
       player.loop = repeatMode === "one";
       player.setPlaybackRate(speed);
-      // إعادة تشغيل المسار تبدأ من الصفر عند اختيار الملف من جديد.
-      const resumeAt = 0;
-      await player.seekTo(0);
-      if (requestSerial !== playRequestSerialRef.current) return;
-      currentItemRef.current = item;
-      setCurrentItem(item);
-      lastSnapshotSecondRef.current = resumeAt;
-      setCurrentTime(resumeAt);
-      setDuration(item.duration);
-      player.play();
+      lastSnapshotSecondRef.current = 0;
       setIsPlaying(true);
-      // تؤجل قليلاً حتى ينشئ ExoPlayer معرّف جلسة الصوت، ثم تطبق منحنيات
-      // المعادل على موسيقى REMO PLAYER الفعلية فقط، لا على مشغل الفيديو.
+      if (!isNewPlayer && (player.currentTime || 0) > 0.2) {
+        void player.seekTo(0).catch(() => undefined);
+      }
+      player.play();
+      void sessionPromise;
       setTimeout(() => {
         void loadEqualizerSettings().then((settings) => applyNativeAudioEffects(settings));
-      }, 260);
+      }, 220);
     } catch {
       Alert.alert("تعذّر تشغيل الملف", "تحقق من أن الملف ما زال متاحاً على جهازك ثم حاول مرة أخرى.");
     }
-  }, [attachStatusListener, items, prepareAudioSession, releaseAudioPlayer, releaseVideoPlayer, repeatMode, speed]);
+  }, [attachStatusListener, items, prepareAudioSession, releaseAudioPlayer, releaseVideoPlayer, repeatMode, speed, videoPlayer]);
 
   const togglePlayback = useCallback(() => {
     const player = playerRef.current;

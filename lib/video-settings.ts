@@ -5,6 +5,8 @@ export type ProgressPosition = "center" | "bottom";
 export type ProgressDirection = "rtl" | "ltr";
 export type ProgressStyle = "line" | "thick" | "glow" | "dashed";
 export type ProgressThumbStyle = "circle" | "square" | "diamond";
+export type OrientationMode = "auto" | "landscape" | "portrait";
+export type ResumeMode = "ask" | "auto" | "restart";
 
 export const VIDEO_TOOL_IDS = [
   "memory",
@@ -18,6 +20,7 @@ export const VIDEO_TOOL_IDS = [
   "background",
   "cast",
   "display",
+  "enhance",
   "speed",
   "rotate",
   "lock",
@@ -33,6 +36,10 @@ export type VideoToolId = (typeof VIDEO_TOOL_IDS)[number];
 
 export type VideoSettings = {
   decoderMode: "auto" | "hardware" | "software";
+  orientationMode: OrientationMode;
+  autoUpscaleLowResEnabled: boolean;
+  autoPlayNext: boolean;
+  resumeMode: ResumeMode;
   qualityEnhancementEnabled: boolean;
   preferredAudioLanguage: string;
   seekInterval: number;
@@ -57,6 +64,10 @@ export type VideoSettings = {
 
 export const DEFAULT_VIDEO_SETTINGS: VideoSettings = {
   decoderMode: "auto",
+  orientationMode: "auto",
+  autoUpscaleLowResEnabled: true,
+  autoPlayNext: true,
+  resumeMode: "ask",
   qualityEnhancementEnabled: true,
   preferredAudioLanguage: "system",
   seekInterval: 10,
@@ -105,6 +116,16 @@ export function normalizeVideoSettings(value: Partial<VideoSettings> | null | un
       value?.decoderMode === "hardware" || value?.decoderMode === "software"
         ? value.decoderMode
         : DEFAULT_VIDEO_SETTINGS.decoderMode,
+    orientationMode:
+      value?.orientationMode === "landscape" || value?.orientationMode === "portrait"
+        ? value.orientationMode
+        : DEFAULT_VIDEO_SETTINGS.orientationMode,
+    autoUpscaleLowResEnabled: value?.autoUpscaleLowResEnabled ?? DEFAULT_VIDEO_SETTINGS.autoUpscaleLowResEnabled,
+    autoPlayNext: value?.autoPlayNext ?? DEFAULT_VIDEO_SETTINGS.autoPlayNext,
+    resumeMode:
+      value?.resumeMode === "auto" || value?.resumeMode === "restart"
+        ? value.resumeMode
+        : DEFAULT_VIDEO_SETTINGS.resumeMode,
     qualityEnhancementEnabled: value?.qualityEnhancementEnabled ?? DEFAULT_VIDEO_SETTINGS.qualityEnhancementEnabled,
     preferredAudioLanguage:
       typeof value?.preferredAudioLanguage === "string" && value.preferredAudioLanguage.trim()
@@ -182,17 +203,25 @@ export function matchPreferredAudioTrack<T extends { language?: string | null; l
   );
 }
 
+let cachedVideoSettings: VideoSettings | null = null;
+
+export function getCachedVideoSettings(): VideoSettings | null {
+  return cachedVideoSettings;
+}
+
 export async function loadVideoSettings(): Promise<VideoSettings> {
   try {
     const raw = await AsyncStorage.getItem(STORAGE_KEY);
-    return normalizeVideoSettings(raw ? (JSON.parse(raw) as Partial<VideoSettings>) : null);
+    cachedVideoSettings = normalizeVideoSettings(raw ? (JSON.parse(raw) as Partial<VideoSettings>) : null);
+    return cachedVideoSettings;
   } catch {
-    return DEFAULT_VIDEO_SETTINGS;
+    return cachedVideoSettings ?? DEFAULT_VIDEO_SETTINGS;
   }
 }
 
 export async function saveVideoSettings(value: Partial<VideoSettings>): Promise<VideoSettings> {
   const next = normalizeVideoSettings(value);
+  cachedVideoSettings = next;
   await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(next));
   return next;
 }

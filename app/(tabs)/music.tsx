@@ -1,7 +1,8 @@
 import MaterialIcons from "@expo/vector-icons/MaterialIcons";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import * as Sharing from "expo-sharing";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { useFocusEffect } from "@react-navigation/native";
 import { Alert, BackHandler, FlatList, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 
 import { colors, EmptyState, MediaRow, ActivePlayingBadge } from "@/components/remo-ui";
@@ -33,8 +34,8 @@ export default function MusicScreen() {
   const [activeView, setActiveView] = useState<MusicView>("tracks");
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<MediaSort>("recent");
-  const [selectedCollection, setSelectedCollection] = useState<Collection | null>(null);
-  const [selectedFolder, setSelectedFolder] = useState<Folder | null>(null);
+  const [selectedCollectionId, setSelectedCollectionId] = useState<string | null>(null);
+  const [selectedFolderPath, setSelectedFolderPath] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [cleanerModalOpen, setCleanerModalOpen] = useState(false);
   const tracks = useMemo(() => sortMediaItems(items.filter((item) => item.mediaType === "audio" && (!hideSecureFolder || !secureItemIds.includes(item.id))), sort), [items, sort, secureItemIds, hideSecureFolder]);
@@ -45,26 +46,36 @@ export default function MusicScreen() {
   const visibleFolders = useMemo(() => folders.filter((folder) => !query.trim() || `${folder.title} ${folder.path}`.toLocaleLowerCase("ar").includes(query.trim().toLocaleLowerCase("ar"))), [folders, query]);
   const visibleAlbums = useMemo(() => albums.filter((album) => !query.trim() || album.name.toLocaleLowerCase("ar").includes(query.trim().toLocaleLowerCase("ar"))), [albums, query]);
   const visibleArtists = useMemo(() => artists.filter((artist) => !query.trim() || artist.name.toLocaleLowerCase("ar").includes(query.trim().toLocaleLowerCase("ar"))), [artists, query]);
+  const selectedCollection = useMemo(() => {
+    if (!selectedCollectionId) return null;
+    return [...albums, ...artists].find((c) => c.id === selectedCollectionId) ?? null;
+  }, [albums, artists, selectedCollectionId]);
+  const selectedFolder = useMemo(() => (selectedFolderPath ? folders.find((f) => f.path === selectedFolderPath) ?? null : null), [folders, selectedFolderPath]);
+  useFocusEffect(
+    useCallback(() => {
+      void refreshDeviceLibrary({ silent: true });
+    }, [refreshDeviceLibrary])
+  );
 
   useEffect(() => {
-    if (!selectedCollection && !selectedFolder) return;
+    if (!selectedCollectionId && !selectedFolderPath) return;
     const sub = BackHandler.addEventListener("hardwareBackPress", () => {
-      if (selectedCollection) { setSelectedCollection(null); return true; }
-      if (selectedFolder) { setSelectedFolder(null); return true; }
+      if (selectedCollectionId) { setSelectedCollectionId(null); return true; }
+      if (selectedFolderPath) { setSelectedFolderPath(null); return true; }
       return false;
     });
     return () => sub.remove();
-  }, [selectedCollection, selectedFolder]);
+  }, [selectedCollectionId, selectedFolderPath]);
   useEffect(() => {
     if (!folderPath) return;
     const folder = folders.find((candidate) => candidate.path === folderPath);
     if (!folder) return;
     setActiveView("folders");
-    setSelectedCollection(null);
-    setSelectedFolder(folder);
+    setSelectedCollectionId(null);
+    setSelectedFolderPath(folder.path);
   }, [folderPath, folders]);
   const openTrack = async (item: MediaItem, sourceQueue: MediaItem[] = tracks, originFolderPath?: string) => {
-    await playItem(item, sourceQueue);
+    void playItem(item, sourceQueue);
     const route = originFolderPath ? `/player/audio?folderPath=${encodeURIComponent(originFolderPath)}` : "/player/audio";
     router.push(route as never);
   };
@@ -73,19 +84,19 @@ export default function MusicScreen() {
   const shareSelected = async () => { const selected = visibleTracks.filter((item) => selectedIds.has(item.id)); if (!selected.length || !(await Sharing.isAvailableAsync())) return; if (selected.length > 1) Alert.alert("مشاركة متعددة", "سيتم فتح المشاركة للملف الأول المحدد لأن مشاركة عدة ملفات تعتمد على دعم مزوّد الملفات في Android."); await Sharing.shareAsync(selected[0].uri, { dialogTitle: `مشاركة ${selected[0].title}`, mimeType: "audio/*" }); };
   const deleteSelected = () => Alert.alert("حذف الملفات", `هل تريد حذف ${selectedIds.size} ملف؟`, [{ text: "إلغاء", style: "cancel" }, { text: "حذف", style: "destructive", onPress: async () => { await deleteMediaItems([...selectedIds]); setSelectedIds(new Set()); } }]);
 
-  if (selectedCollection) return <CollectionDetail title={selectedCollection.name} subtitle={`${selectedCollection.count} أغنيات`} items={selectedCollection.items} onBack={() => setSelectedCollection(null)} onOpenTrack={(item) => openTrack(item, selectedCollection.items)} />;
-  if (selectedFolder) return <CollectionDetail title={selectedFolder.title} subtitle={`${selectedFolder.items.length} أغنيات · ${selectedFolder.path}`} items={selectedFolder.items} backLabel="العودة إلى المجلدات" onBack={() => setSelectedFolder(null)} onOpenTrack={(item) => openTrack(item, selectedFolder.items, selectedFolder.path)} />;
+  if (selectedCollection) return <CollectionDetail title={selectedCollection.name} subtitle={`${selectedCollection.count} أغنيات`} items={selectedCollection.items} onBack={() => setSelectedCollectionId(null)} onOpenTrack={(item) => openTrack(item, selectedCollection.items)} />;
+  if (selectedFolder) return <CollectionDetail title={selectedFolder.title} subtitle={`${selectedFolder.items.length} أغنيات · ${selectedFolder.path}`} items={selectedFolder.items} backLabel="العودة إلى المجلدات" onBack={() => setSelectedFolderPath(null)} onOpenTrack={(item) => openTrack(item, selectedFolder.items, selectedFolder.path)} />;
 
   return <ScreenContainer className="px-0">{selectedIds.size ? <SelectionToolbar count={selectedIds.size} onClose={() => setSelectedIds(new Set())} onShare={() => void shareSelected()} onDelete={deleteSelected} /> : null}<FlatList data={activeView === "tracks" ? visibleTracks : activeView === "folders" ? visibleFolders : activeView === "albums" ? visibleAlbums : visibleArtists} keyExtractor={(item) => "items" in item ? (item as unknown as Folder | Collection).name : (item as MediaItem).id} renderItem={({ item }) => {
     if ("items" in item && activeView === "folders") {
       const folder = item as unknown as Folder;
       const isCurrent = Boolean(currentItem && folder.items.some((it) => it.id === currentItem.id || it.uri === currentItem.uri));
-      return <FolderRow folder={folder} isCurrent={isCurrent} onPress={() => setSelectedFolder(folder)} />;
+      return <FolderRow folder={folder} isCurrent={isCurrent} onPress={() => setSelectedFolderPath(folder.path)} />;
     }
     if ("items" in item) {
       const collection = item as unknown as Collection;
       const isCurrent = Boolean(currentItem && collection.items.some((it) => it.id === currentItem.id || it.uri === currentItem.uri));
-      return <CollectionRow collection={collection} isCurrent={isCurrent} onPress={() => setSelectedCollection(collection)} />;
+      return <CollectionRow collection={collection} isCurrent={isCurrent} onPress={() => setSelectedCollectionId(collection.id)} />;
     }
     const track = item as MediaItem;
     const isCurrentTrack = Boolean(currentItem && (currentItem.id === track.id || currentItem.uri === track.uri));
@@ -93,7 +104,7 @@ export default function MusicScreen() {
   }} ListHeaderComponent={<><View style={styles.header}><View style={styles.headerActions}><Pressable onPress={() => router.canGoBack() ? router.back() : router.replace("/" as never)} style={styles.headerButton} accessibilityLabel="رجوع"><MaterialIcons name="arrow-forward" size={25} color={colors.text} /></Pressable><Pressable onPress={() => router.push("/settings" as never)} style={styles.headerButton}><MaterialIcons name="more-vert" size={25} color={colors.text} /></Pressable></View><View style={styles.headerActions}><Pressable onPress={() => router.push("/player/equalizer" as never)} style={styles.headerButton} accessibilityLabel="المعادل الصوتي"><MaterialIcons name="graphic-eq" size={22} color={colors.cyan} /></Pressable><Pressable onPress={() => setCleanerModalOpen(true)} style={styles.headerButton} accessibilityLabel="كاشف التكرارات"><MaterialIcons name="cleaning-services" size={20} color={colors.text} /></Pressable><Pressable onPress={() => router.push("/playlists" as never)} style={styles.headerButton} accessibilityLabel="قوائم التشغيل"><MaterialIcons name="queue-music" size={24} color={colors.text} /></Pressable><Pressable onPress={() => void importFiles()} style={styles.headerButton} accessibilityLabel="استيراد صوت"><MaterialIcons name="add-circle-outline" size={25} color={colors.text} /></Pressable></View></View><View style={styles.search}><MaterialIcons name="search" size={23} color={colors.muted} /><TextInput value={query} onChangeText={setQuery} placeholder="ابحث في الموسيقى والمجلدات" placeholderTextColor={colors.muted} style={styles.searchInput} textAlign="right" returnKeyType="search" /></View><View style={styles.tabs}>{views.map((view) => <Pressable key={view.id} onPress={() => setActiveView(view.id)} style={styles.tab}><Text style={[styles.tabText, activeView === view.id && styles.tabTextActive]}>{view.label}</Text>{activeView === view.id ? <View style={styles.tabLine} /> : null}</Pressable>)}</View><View style={styles.sectionHeader}><Text style={styles.sectionTitle}>{activeView === "folders" ? `المجلدات · ${visibleFolders.length}` : activeView === "artists" ? `الفنانون · ${visibleArtists.length}` : activeView === "albums" ? `الألبومات · ${visibleAlbums.length}` : `الأغاني · ${visibleTracks.length}`}</Text><Pressable onPress={() => setSort((current) => nextMediaSort(current))} style={styles.sortButton} accessibilityLabel="تغيير ترتيب الموسيقى"><MaterialIcons name="sort" size={17} color={colors.cyan} /><Text style={styles.sortText}>{sort === "recent" ? "الأحدث" : sort === "title" ? "العنوان" : "المدة"}</Text></Pressable><Text style={styles.sectionHint}>مكتبتك المحلية</Text></View></>} ListEmptyComponent={<EmptyState icon="library-music" title={query ? "لا توجد نتائج مطابقة" : "لا توجد موسيقى هنا"} description={query ? "جرّب كلمة أخرى أو امسح البحث للعودة إلى مكتبتك كاملة." : activeView === "folders" ? "افحص مكتبة جهازك أو استورد ملفات لإظهار المجلدات الموسيقية." : "استورد ملفات صوتية أو افحص موسيقى جهازك لإظهارها هنا."} actionLabel={query ? undefined : isRefreshing ? "جارِ الفهرسة..." : "فهرسة الموسيقى"} onAction={query ? undefined : () => void refreshDeviceLibrary()} />} ItemSeparatorComponent={() => <View style={styles.separator} />} contentContainerStyle={styles.list} /><DuplicateCleanerModal visible={cleanerModalOpen} onClose={() => setCleanerModalOpen(false)} /></ScreenContainer>;
 }
 
-function CollectionDetail({ title, subtitle, items, backLabel = "العودة", onBack, onOpenTrack }: { title: string; subtitle: string; items: MediaItem[]; backLabel?: string; onBack: () => void; onOpenTrack: (item: MediaItem) => Promise<void> }) { const { currentItem, isPlaying } = usePlayer(); const { deleteMediaItems } = useLibrary(); const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set()); const toggle = (id: string) => setSelectedIds((current) => { const next = new Set(current); if (next.has(id)) next.delete(id); else next.add(id); return next; }); const share = async () => { const item = items.find((candidate) => selectedIds.has(candidate.id)); if (item && await Sharing.isAvailableAsync()) await Sharing.shareAsync(item.uri, { dialogTitle: `مشاركة ${item.title}`, mimeType: "audio/*" }); }; const remove = () => Alert.alert("حذف الملفات", `هل تريد حذف ${selectedIds.size} ملف؟`, [{ text: "إلغاء", style: "cancel" }, { text: "حذف", style: "destructive", onPress: async () => { await deleteMediaItems([...selectedIds]); setSelectedIds(new Set()); onBack(); } }]); return <ScreenContainer className="px-0">{selectedIds.size ? <SelectionToolbar count={selectedIds.size} onClose={() => setSelectedIds(new Set())} onShare={() => void share()} onDelete={remove} /> : <View style={styles.detailHeader}><Pressable onPress={onBack} style={styles.folderBackButton} accessibilityLabel={backLabel}><MaterialIcons name="arrow-forward" size={22} color={colors.text} /><Text style={styles.folderBackText}>{backLabel}</Text></Pressable><View style={styles.detailTitleWrap}><Text numberOfLines={1} style={styles.detailTitle}>{title}</Text><Text style={styles.detailSubtitle}>{subtitle}</Text></View></View>}<FlatList data={items} keyExtractor={(item) => item.id} renderItem={({ item }) => <MediaRow item={item} selected={selectedIds.has(item.id)} selectionMode={selectedIds.size > 0} isCurrent={Boolean(currentItem && (currentItem.id === item.id || currentItem.uri === item.uri))} isPlaying={isPlaying} onLongPress={() => setSelectedIds(new Set([item.id]))} onPress={() => selectedIds.size ? toggle(item.id) : void onOpenTrack(item)} />} contentContainerStyle={styles.detailList} /></ScreenContainer>; }
+function CollectionDetail({ title, subtitle, items, backLabel = "العودة", onBack, onOpenTrack }: { title: string; subtitle: string; items: MediaItem[]; backLabel?: string; onBack: () => void; onOpenTrack: (item: MediaItem) => Promise<void> }) { const { currentItem, isPlaying } = usePlayer(); const { deleteMediaItems } = useLibrary(); const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set()); const toggle = (id: string) => setSelectedIds((current) => { const next = new Set(current); if (next.has(id)) next.delete(id); else next.add(id); return next; }); const share = async () => { const item = items.find((candidate) => selectedIds.has(candidate.id)); if (item && await Sharing.isAvailableAsync()) await Sharing.shareAsync(item.uri, { dialogTitle: `مشاركة ${item.title}`, mimeType: "audio/*" }); }; const remove = () => Alert.alert("حذف الملفات", `هل تريد حذف ${selectedIds.size} ملف؟`, [{ text: "إلغاء", style: "cancel" }, { text: "حذف", style: "destructive", onPress: async () => { const deleted = await deleteMediaItems([...selectedIds]); setSelectedIds(new Set()); if (deleted >= items.length) onBack(); } }]); return <ScreenContainer className="px-0">{selectedIds.size ? <SelectionToolbar count={selectedIds.size} onClose={() => setSelectedIds(new Set())} onShare={() => void share()} onDelete={remove} /> : <View style={styles.detailHeader}><Pressable onPress={onBack} style={styles.folderBackButton} accessibilityLabel={backLabel}><MaterialIcons name="arrow-forward" size={22} color={colors.text} /><Text style={styles.folderBackText}>{backLabel}</Text></Pressable><View style={styles.detailTitleWrap}><Text numberOfLines={1} style={styles.detailTitle}>{title}</Text><Text style={styles.detailSubtitle}>{subtitle}</Text></View></View>}<FlatList data={items} keyExtractor={(item) => item.id} renderItem={({ item }) => <MediaRow item={item} selected={selectedIds.has(item.id)} selectionMode={selectedIds.size > 0} isCurrent={Boolean(currentItem && (currentItem.id === item.id || currentItem.uri === item.uri))} isPlaying={isPlaying} onLongPress={() => setSelectedIds(new Set([item.id]))} onPress={() => selectedIds.size ? toggle(item.id) : void onOpenTrack(item)} />} contentContainerStyle={styles.detailList} /></ScreenContainer>; }
 
 function CollectionRow({ collection, onPress, isCurrent = false }: { collection: Collection; onPress: () => void; isCurrent?: boolean }) {
   return (

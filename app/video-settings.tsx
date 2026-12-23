@@ -18,6 +18,8 @@ const SPEED_OPTIONS = [1.25, 1.5, 2] as const;
 const SCRUB_SPEED_OPTIONS = [0.5, 1, 1.5, 2] as const;
 const DECODER_OPTIONS = ["auto", "hardware", "software"] as const;
 const AUDIO_LANGUAGE_OPTIONS = ["system", "ar", "en", "fr", "es", "tr"] as const;
+const ORIENTATION_OPTIONS = ["auto", "landscape", "portrait"] as const;
+const RESUME_OPTIONS = ["ask", "auto", "restart"] as const;
 
 const TOOL_LABELS: Record<VideoToolId, string> = {
   memory: "حفظ اللحظة",
@@ -31,6 +33,7 @@ const TOOL_LABELS: Record<VideoToolId, string> = {
   background: "التشغيل بالخلفية",
   cast: "Chromecast للروابط الشبكية",
   display: "نسبة العرض",
+  enhance: "تحسين الدقة التلقائي HD+",
   speed: "سرعة التشغيل",
   rotate: "التدوير",
   lock: "قفل الأدوات",
@@ -90,6 +93,37 @@ export default function VideoSettingsScreen() {
           <Text style={styles.title}>إعدادات الفيديو</Text>
         </View>
 
+        <Text style={styles.sectionTitle}>اتجاه الشاشة وجودة التشغيل</Text>
+        <View style={styles.group}>
+          <ValueRow
+            title="اتجاه الشاشة عند بدء الفيديو"
+            value={settings.orientationMode === "landscape" ? "أفقي" : settings.orientationMode === "portrait" ? "عمودي" : "حسب الهاتف تلقائياً"}
+            options={[...ORIENTATION_OPTIONS]}
+            selected={settings.orientationMode}
+            labels={{ auto: "حسب الهاتف تلقائياً", landscape: "أفقي", portrait: "عمودي" }}
+            onSelect={(value) => update({ orientationMode: value as VideoSettings["orientationMode"] })}
+          />
+          <SwitchRow
+            title="تحسين دقة المقاطع الضعيفة تلقائياً (144p / 240p)"
+            description="يكتشف تلقائياً الفيديوهات منخفضة الدقة ويرقي المسار أو يفعّل تحسين الوضوح والحدة."
+            value={settings.autoUpscaleLowResEnabled}
+            onToggle={() => toggle("autoUpscaleLowResEnabled")}
+          />
+          <SwitchRow
+            title="التشغيل التلقائي للفيديو التالي"
+            description="الانتقال تلقائياً إلى المقطع التالي عند انتهاء الفيديو الحالي."
+            value={settings.autoPlayNext}
+            onToggle={() => toggle("autoPlayNext")}
+          />
+          <ValueRow
+            title="استئناف التشغيل عند الفتح"
+            value={settings.resumeMode === "auto" ? "تلقائي" : settings.resumeMode === "restart" ? "من البداية" : "اسألني"}
+            options={[...RESUME_OPTIONS]}
+            selected={settings.resumeMode}
+            labels={{ ask: "اسألني", auto: "تلقائي", restart: "من البداية" }}
+            onSelect={(value) => update({ resumeMode: value as VideoSettings["resumeMode"] })}
+          />
+        </View>
         <Text style={styles.sectionTitle}>تخصيص شريط الأدوات</Text>
         <View style={styles.group}>
           <ValueRow

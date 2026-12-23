@@ -29,16 +29,17 @@ import { resolveDoubleTapSeekSeconds, resolveLocalBrightness, resolveLocalVolume
 import { getVideoBackgroundPlaybackSetting, setVideoBackgroundPlaybackSetting, nextVideoPlaybackSpeed } from "@/lib/video-playback-settings";
 import { resolveVideoProgressSeek } from "@/lib/video-progress";
 import { createVideoMemoryCapsule, loadVideoMemoryCapsules, removeVideoMemoryCapsule, saveVideoMemoryCapsules, upsertVideoMemoryCapsule, type VideoMemoryCapsule } from "@/lib/video-memory-capsules";
-import { DEFAULT_VIDEO_SETTINGS, loadVideoSettings, matchPreferredAudioTrack, type VideoSettings, type VideoToolId } from "@/lib/video-settings";
+import { DEFAULT_VIDEO_SETTINGS, getCachedVideoSettings, loadVideoSettings, matchPreferredAudioTrack, type VideoSettings, type VideoToolId } from "@/lib/video-settings";
 import { resolveSafeVideoSeek } from "@/lib/video-seek";
 import { shouldPauseVideoForBackground } from "@/lib/video-background-policy";
-import { shouldAttemptFfmpegExtraction } from "@/lib/video-engine";
+import { analyzeVideoResolutionQuality, shouldAttemptFfmpegExtraction } from "@/lib/video-engine";
 import {
   checkExtractedCache,
   extractAndPrepareVideo,
   isExoPlayerSourceError,
   isLegacyExtractionFormat,
   cancelExtraction,
+  upscaleLowResVideoWithFfmpeg,
   type ExtractionProgress,
 } from "@/lib/ffmpeg-extractor";
 import { loadRememberedVideoAspect, nextQuickFrameAspect, resolveFixedFrameLayout, resolveSourceAspect, resolveVideoContentFit, saveRememberedVideoAspect, type FrameAspect, type VideoFitMode } from "@/lib/video-display-settings";
@@ -170,7 +171,10 @@ export default function VideoPlayerScreen() {
   const [videoTitleVisible, setVideoTitleVisible] = useState(true);
   const [controlsActivity, setControlsActivity] = useState(0);
   const [controlsLocked, setControlsLocked] = useState(false);
-  const [autoRotateEnabled, setAutoRotateEnabled] = useState(false);
+  const [autoRotateEnabled, setAutoRotateEnabled] = useState(true);
+  const [hdEnhanceActive, setHdEnhanceActive] = useState(false);
+  const [detectedQualityLabel, setDetectedQualityLabel] = useState<string | null>(null);
+  const upscaledAttemptedRef = useRef<Set<string>>(new Set());
   const [repeatStart, setRepeatStart] = useState<number | null>(null);
   const [repeatEnd, setRepeatEnd] = useState<number | null>(null);
   const [subtitleTrack, setSubtitleTrack] = useState<LocalSubtitleTrack | null>(null);
@@ -193,8 +197,13 @@ export default function VideoPlayerScreen() {
   const [translationOpen, setTranslationOpen] = useState(false);
   const [targetLanguage, setTargetLanguage] = useState<TranslationLanguage>("العربية");
   const [playbackError, setPlaybackError] = useState<string | null>(null);
-  const [videoSettings, setVideoSettings] = useState<VideoSettings>(DEFAULT_VIDEO_SETTINGS);
-  const [videoSettingsLoaded, setVideoSettingsLoaded] = useState(false);
+  const initialCachedSettings = getCachedVideoSettings();
+  const [videoSettings, setVideoSettings] = useState<VideoSettings>(initialCachedSettings ?? DEFAULT_VIDEO_SETTINGS);
+  const [videoSettingsLoaded, setVideoSettingsLoaded] = useState(Boolean(initialCachedSettings));
+  const videoSettingsRef = useRef<VideoSettings>(initialCachedSettings ?? DEFAULT_VIDEO_SETTINGS);
+  useEffect(() => {
+    videoSettingsRef.current = videoSettings;
+  }, [videoSettings]);
   const [actionHudText, setActionHudText] = useState<string | null>(null);
   const lastTapRef = useRef<{ time: number; x: number } | null>(null);
   const singleTapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -302,13 +311,24 @@ export default function VideoPlayerScreen() {
 
   useEffect(() => {
     if (Platform.OS === "web") return;
-    setSelectedFrameAspect((current) => current ?? "16:9");
-    // لا نفتح الاتجاه للحساس تلقائياً؛ يبدأ الفيديو أفقياً مثل 1.0.60.
-    void ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.LANDSCAPE).catch(() => undefined);
     return () => {
       void ScreenOrientation.unlockAsync().catch(() => undefined);
     };
   }, []);
+
+  useEffect(() => {
+    if (Platform.OS === "web" || !videoSettingsLoaded) return;
+    if (videoSettings.orientationMode === "landscape") {
+      setAutoRotateEnabled(false);
+      void ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.LANDSCAPE).catch(() => undefined);
+    } else if (videoSettings.orientationMode === "portrait") {
+      setAutoRotateEnabled(false);
+      void ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => undefined);
+    } else {
+      setAutoRotateEnabled(true);
+      void ScreenOrientation.unlockAsync().catch(() => undefined);
+    }
+  }, [videoSettingsLoaded, videoSettings.orientationMode]);
 
   useEffect(() => {
     if (Platform.OS === "web") return;
@@ -406,21 +426,69 @@ export default function VideoPlayerScreen() {
   }, [audioTracks, player, systemLanguageCode, videoSettings.preferredAudioLanguage]);
 
   useEffect(() => {
-    if (!videoSettings.qualityEnhancementEnabled) return;
-    const onSourceLoad = ({ availableVideoTracks }: { availableVideoTracks: { size: { width: number; height: number }; isSupported: boolean }[] }) => {
-      const bestTrack = availableVideoTracks
-        .filter((track) => track.isSupported)
-        .sort((a, b) => (b.size.width * b.size.height) - (a.size.width * a.size.height))[0];
-      if (!bestTrack) return;
-      setSourceAspect(resolveSourceAspect(bestTrack.size.width, bestTrack.size.height));
-      if (!videoSettings.rememberAspectRatio || !rememberedAspectExistsRef.current) {
-        setVideoFit("contain");
-        setSelectedFrameAspect("source");
+    setHdEnhanceActive(false);
+    setDetectedQualityLabel(null);
+  }, [currentVideoUri]);
+
+  useEffect(() => {
+    const evaluateVideoQuality = (tracks: { id?: string; size: { width: number; height: number }; bitrate?: number | null; isSupported: boolean }[]) => {
+      const analysis = analyzeVideoResolutionQuality(tracks, player.videoTrack as any);
+      if (analysis.currentLabel && analysis.currentLabel !== "تلقائي") {
+        setDetectedQualityLabel(analysis.currentLabel);
+      }
+      if (analysis.bestTrack) {
+        setSourceAspect(resolveSourceAspect(analysis.bestTrack.size.width, analysis.bestTrack.size.height));
+        if (videoSettings.qualityEnhancementEnabled && (!videoSettings.rememberAspectRatio || !rememberedAspectExistsRef.current)) {
+          setVideoFit("contain");
+          setSelectedFrameAspect("source");
+        }
+      }
+      if (!videoSettings.autoUpscaleLowResEnabled) return;
+      if (analysis.betterTrack && "videoTrack" in player) {
+        try {
+          (player as any).videoTrack = analysis.betterTrack;
+          if (analysis.enhancementLabel) setActionHudText(analysis.enhancementLabel);
+        } catch {
+          // Adaptive track lock not exposed on all devices
+        }
+      }
+      if (analysis.isLowRes) {
+        setHdEnhanceActive(true);
+        setActionHudText(analysis.enhancementLabel ?? `تحسين تلقائي للجودة (${analysis.currentLabel} ← HD+)`);
+        const sourceUri = resolvedVideoUri || currentVideoUri;
+        if (sourceUri && sourceUri.startsWith("file://") && !upscaledAttemptedRef.current.has(sourceUri)) {
+          upscaledAttemptedRef.current.add(sourceUri);
+          void upscaleLowResVideoWithFfmpeg(sourceUri).then((res) => {
+            if (!res.success || !res.outputUri || res.outputUri === sourceUri) return;
+            const resumeAt = Math.max(0, player.currentTime || 0);
+            void (async () => {
+              try {
+                if (typeof player.replaceAsync === "function") {
+                  await player.replaceAsync({ uri: res.outputUri });
+                } else {
+                  player.replace({ uri: res.outputUri });
+                }
+                if (resumeAt > 0.5) player.currentTime = resumeAt;
+                player.play();
+                setActionHudText("تمت ترقية الدقة إلى 720p HD");
+              } catch {
+                // Keep instant clarity enhancement active
+              }
+            })();
+          });
+        }
       }
     };
-    const subscription = player.addListener("sourceLoad", onSourceLoad);
-    return () => subscription.remove();
-  }, [player, videoSettings.qualityEnhancementEnabled, videoSettings.rememberAspectRatio]);
+
+    const onSourceLoad = ({ availableVideoTracks }: { availableVideoTracks: { id?: string; size: { width: number; height: number }; bitrate?: number | null; isSupported: boolean }[] }) => {
+      evaluateVideoQuality(availableVideoTracks);
+    };
+    const subLoad = player.addListener("sourceLoad", onSourceLoad);
+    if (player.availableVideoTracks?.length) {
+      evaluateVideoQuality(player.availableVideoTracks as any);
+    }
+    return () => subLoad.remove();
+  }, [currentVideoUri, player, resolvedVideoUri, videoSettings.autoUpscaleLowResEnabled, videoSettings.qualityEnhancementEnabled, videoSettings.rememberAspectRatio]);
 
   const cancelActiveExtraction = useCallback(() => {
     extractionCanceledRef.current = true;
@@ -535,41 +603,31 @@ export default function VideoPlayerScreen() {
   }, [player, playNext, playPrevious, repeatMode]);
 
   useEffect(() => {
-    if (!videoSettingsLoaded || !currentVideoUri) return;
+    if (!currentVideoUri) return;
     let disposed = false;
     const loadForegroundVideo = async () => {
-
-      const memory = currentItem?.id ? await getPlaybackMemory(currentItem.id) : null;
-      const resumeAt = resumePosition(memory, currentItem?.duration);
+      const memoryPromise = currentItem?.id ? getPlaybackMemory(currentItem.id).catch(() => null) : Promise.resolve(null);
       lastSavedSecondRef.current = 0;
-      if (resumeAt > 4) {
-        // Show mini-prompt asking user to resume or restart from beginning
-        setResumePrompt({ seconds: resumeAt, visible: true });
-        if (resumeTimeoutRef.current) clearTimeout(resumeTimeoutRef.current);
-        resumeTimeoutRef.current = setTimeout(() => {
-          setResumePrompt((prev) => (prev ? { ...prev, visible: false } : null));
-        }, 8500);
-      } else {
-        setResumePrompt(null);
-      }
+      setResumePrompt(null);
 
       let playableUri = currentVideoUri;
-      try {
-        const cachedExtracted = await checkExtractedCache(currentVideoUri);
-        if (cachedExtracted) {
-          playableUri = cachedExtracted;
-        } else {
-          playableUri = await resolvePlayableVideoUri(currentVideoUri, currentItem?.title || currentVideoUri);
+      const isLegacy = isLegacyExtractionFormat(currentItem?.title || currentVideoUri);
+      if (isLegacy) {
+        try {
+          const cachedExtracted = await checkExtractedCache(currentVideoUri);
+          if (cachedExtracted) {
+            playableUri = cachedExtracted;
+          } else {
+            playableUri = await resolvePlayableVideoUri(currentVideoUri, currentItem?.title || currentVideoUri);
+          }
+        } catch {
+          playableUri = currentVideoUri;
         }
-      } catch {
-        playableUri = currentVideoUri;
       }
       if (disposed) return;
       setResolvedVideoUri(playableUri);
-
       try {
         setPlaybackError(null);
-        player.pause();
         player.staysActiveInBackground = backgroundPlaybackRef.current;
         player.showNowPlayingNotification = backgroundPlaybackRef.current;
         const sourcePayload = {
@@ -587,6 +645,21 @@ export default function VideoPlayerScreen() {
         if (disposed) return;
         player.play();
         setIsPlaying(true);
+
+        const memory = await memoryPromise;
+        if (disposed) return;
+        const resumeAt = resumePosition(memory, currentItem?.duration);
+        const mode = videoSettingsRef.current.resumeMode;
+        if (resumeAt > 4 && mode === "auto") {
+          player.currentTime = resumeAt;
+          setActionHudText(`استئناف تلقائي عند ${formatDuration(resumeAt)}`);
+        } else if (resumeAt > 4 && mode === "ask") {
+          setResumePrompt({ seconds: resumeAt, visible: true });
+          if (resumeTimeoutRef.current) clearTimeout(resumeTimeoutRef.current);
+          resumeTimeoutRef.current = setTimeout(() => {
+            setResumePrompt((prev) => (prev ? { ...prev, visible: false } : null));
+          }, 8500);
+        }
       } catch (error) {
         const message = error instanceof Error ? error.message : "";
         if (!disposed && !extractionAttemptedUrisRef.current.has(playableUri) && shouldAttemptFfmpegExtraction(currentVideoUri || playableUri, message)) {
@@ -612,7 +685,7 @@ export default function VideoPlayerScreen() {
         // ignore
       }
     };
-  }, [videoSettingsLoaded, currentVideoUri, currentItem?.artist, currentItem?.id, currentItem?.duration, currentItem?.title, player, cancelActiveExtraction, triggerFfmpegExtraction, videoBackgroundUri]);
+  }, [currentVideoUri, currentItem?.artist, currentItem?.id, currentItem?.duration, currentItem?.title, player, cancelActiveExtraction, triggerFfmpegExtraction, videoBackgroundUri]);
 
   useEffect(() => {
     const subscription = AppState.addEventListener("change", (nextAppState) => {
@@ -674,11 +747,11 @@ export default function VideoPlayerScreen() {
       const cur = player.currentTime;
       if (dur > 1 && cur >= Math.max(0, dur - 1.5)) {
         if (lastAutoAdvancedItemRef.current === currentItem?.id) return;
-        if (sleepOnVideoEnd) {
-          setSleepOnVideoEnd(false);
+        if (sleepOnVideoEnd || !videoSettings.autoPlayNext) {
+          if (sleepOnVideoEnd) setSleepOnVideoEnd(false);
           player.pause();
           setIsPlaying(false);
-          setActionHudText("توقف التشغيل بنهاية الفيديو");
+          setActionHudText(sleepOnVideoEnd ? "توقف التشغيل بنهاية الفيديو" : "انتهى التشغيل");
           return;
         }
         lastAutoAdvancedItemRef.current = currentItem?.id ?? null;
@@ -702,7 +775,7 @@ export default function VideoPlayerScreen() {
     lastAutoAdvancedItemRef.current = null;
   }, [currentItem?.id]);
   useEffect(() => {
-    if (!currentItem?.id || repeatMode === "one" || playbackErrorRef.current || isNavigatingVideoRef.current) return;
+    if (!currentItem?.id || !videoSettings.autoPlayNext || repeatMode === "one" || playbackErrorRef.current || isNavigatingVideoRef.current) return;
     if (playbackDuration <= 1 || playbackTime < playbackDuration - 0.8 || isAutoAdvancingRef.current) return;
     if (lastAutoAdvancedItemRef.current === currentItem.id) return;
     lastAutoAdvancedItemRef.current = currentItem.id;
@@ -1319,20 +1392,85 @@ export default function VideoPlayerScreen() {
   }
 
   const rotateVideo = () => {
+    if (Platform.OS === "web") return;
+    if (autoRotateEnabled) {
+      setAutoRotateEnabled(false);
+      const lockTarget = isLandscape
+        ? ScreenOrientation.OrientationLock.LANDSCAPE
+        : ScreenOrientation.OrientationLock.PORTRAIT_UP;
+      void ScreenOrientation.lockAsync(lockTarget).catch(() => undefined);
+      setActionHudText("تم إيقاف التدوير التلقائي (تثبيت الاتجاه)");
+    } else {
+      setAutoRotateEnabled(true);
+      void ScreenOrientation.unlockAsync().catch(() => undefined);
+      setActionHudText("التدوير التلقائي حسب اتجاه الهاتف: مفعل");
+    }
+  };
+  const flipOrientationManually = () => {
+    if (Platform.OS === "web") return;
     setAutoRotateEnabled(false);
     const target = isLandscape
       ? ScreenOrientation.OrientationLock.PORTRAIT_UP
       : ScreenOrientation.OrientationLock.LANDSCAPE;
     void ScreenOrientation.lockAsync(target).catch(() => undefined);
+    setActionHudText(isLandscape ? "تم التحويل إلى الوضع العمودي" : "تم التحويل إلى الوضع الأفقي");
+  };
+  const toggleHdEnhance = () => {
+    const next = !hdEnhanceActive;
+    setHdEnhanceActive(next);
+    if (next) {
+      const analysis = analyzeVideoResolutionQuality(player.availableVideoTracks as any, player.videoTrack as any);
+      if (analysis.betterTrack && "videoTrack" in player) {
+        try {
+          (player as any).videoTrack = analysis.betterTrack;
+        } catch {
+          // Adaptive track lock not exposed on all devices
+        }
+      } else if (analysis.bestTrack && "videoTrack" in player) {
+        try {
+          (player as any).videoTrack = analysis.bestTrack;
+        } catch {
+          // ignore
+        }
+      }
+      applyAspectChange("contain", "source");
+      setDisplayMode("quality");
+      const sourceUri = resolvedVideoUri || currentVideoUri;
+      if (analysis.isLowRes && sourceUri && sourceUri.startsWith("file://") && !upscaledAttemptedRef.current.has(sourceUri)) {
+        upscaledAttemptedRef.current.add(sourceUri);
+        void upscaleLowResVideoWithFfmpeg(sourceUri).then((res) => {
+          if (!res.success || !res.outputUri || res.outputUri === sourceUri) return;
+          const resumeAt = Math.max(0, player.currentTime || 0);
+          void (async () => {
+            try {
+              if (typeof player.replaceAsync === "function") {
+                await player.replaceAsync({ uri: res.outputUri });
+              } else {
+                player.replace({ uri: res.outputUri });
+              }
+              if (resumeAt > 0.5) player.currentTime = resumeAt;
+              player.play();
+              setActionHudText("تمت ترقية الدقة إلى 720p HD");
+            } catch {
+              // Keep instant enhancement active
+            }
+          })();
+        });
+      }
+      setActionHudText(
+        analysis.enhancementLabel ??
+          `تحسين الدقة والوضوح HD+: مفعل${detectedQualityLabel ? ` (${detectedQualityLabel})` : ""}`
+      );
+    } else {
+      setDisplayMode("auto");
+      setActionHudText("تحسين الدقة التلقائي: متوقف");
+    }
   };
   const handleFirstFrame = () => {
     setControlsVisible(true);
     setControlsActivity((activity) => activity + 1);
     if (Platform.OS === "web") return;
     revealControls();
-    if (!selectedFrameAspect) setSelectedFrameAspect("16:9");
-    if (!autoRotateEnabled || isLandscape) return;
-    void ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.LANDSCAPE).catch(() => undefined);
   };
   const applyAspectChange = (nextFit: VideoFitMode, nextAspect: FrameAspect | null) => {
     setVideoFit(nextFit);
@@ -1354,6 +1492,11 @@ export default function VideoPlayerScreen() {
     const bestTrack = supportedTracks[0];
     if (mode === "quality") {
       if (bestTrack) {
+        try {
+          if ("videoTrack" in player) (player as any).videoTrack = bestTrack;
+        } catch {
+          // ignore
+        }
         applyAspectChange("contain", "source");
         setDisplayMode(mode);
         Alert.alert("تم تفعيل HD", `سيستخدم المشغل أعلى مسار مدعوم فعلياً: ${bestTrack.size.width}×${bestTrack.size.height}${bestTrack.bitrate ? `، ${Math.round(bestTrack.bitrate / 1000)} kbps` : ""}.`);
@@ -1572,6 +1715,7 @@ export default function VideoPlayerScreen() {
         <View collapsable={false} {...panResponder.panHandlers} style={styles.gestureSurface} />
         <Pressable onPress={exitVideo} style={styles.persistentBack} accessibilityLabel="العودة إلى مجلد الفيديو"><MaterialIcons name="arrow-forward" size={25} color={colors.text} /></Pressable>
         <Pressable onPress={() => setSubtitlePanelOpen(true)} style={[styles.captionButton, subtitlePanelOpen && styles.captionButtonActive]} accessibilityLabel="فتح إعدادات الترجمة"><MaterialIcons name="closed-caption" size={23} color={subtitlePanelOpen ? colors.background : colors.text} /><Text style={[styles.captionButtonText, subtitlePanelOpen && styles.captionButtonTextActive]}>CC</Text></Pressable>
+        {hdEnhanceActive ? <View pointerEvents="none" style={styles.hdEnhanceBadge}><MaterialIcons name="auto-fix-high" size={14} color="#06101A" /><Text style={styles.hdEnhanceBadgeText}>HD+ {detectedQualityLabel ?? "محسّن"}</Text></View> : null}
         {nightMode ? <View pointerEvents="none" style={styles.nightOverlay} /> : null}
         {subtitleEnabled && activeCue ? <View pointerEvents="none" style={[styles.subtitleOverlay, { backgroundColor: subtitleAppearance.backgroundColor }]}><Text style={[styles.subtitleText, { color: subtitleAppearance.color, fontSize: subtitleAppearance.fontSize, lineHeight: Math.round(subtitleAppearance.fontSize * 1.4) }]}>{activeCue.text}</Text></View> : null}
         {volumeHud ? (
@@ -2049,11 +2193,14 @@ export default function VideoPlayerScreen() {
                   >
                     <MaterialIcons name="aspect-ratio" size={20} color={fitPanelOpen ? colors.background : colors.text} />
                   </Pressable>
+                  <Pressable onPress={toggleHdEnhance} style={[styles.quickIcon, { display: showTool("enhance") ? "flex" : "none" }, { backgroundColor: videoSettings.toolbarButtonColor, borderColor: videoSettings.toolbarBorderColor }, hdEnhanceActive && styles.quickIconActive]} accessibilityLabel="تحسين الدقة التلقائي HD+">
+                    <MaterialIcons name="high-quality" size={20} color={hdEnhanceActive ? colors.background : colors.text} />
+                  </Pressable>
                   <Pressable onPress={() => setSpeedModalOpen(true)} onLongPress={cycleSpeed} style={[styles.quickIcon, { display: showTool("speed") ? "flex" : "none" }, { backgroundColor: videoSettings.toolbarButtonColor, borderColor: videoSettings.toolbarBorderColor }, speed !== 1 && styles.quickIconActive]} accessibilityLabel="سرعة التشغيل">
                     <Text style={[styles.quickSpeed, speed !== 1 && { color: colors.background }]}>{speed}×</Text>
                   </Pressable>
-                  <Pressable onPress={rotateVideo} style={[styles.quickIcon, { display: showTool("rotate") ? "flex" : "none" }, { backgroundColor: videoSettings.toolbarButtonColor, borderColor: videoSettings.toolbarBorderColor }, autoRotateEnabled && styles.quickIconActive]} accessibilityLabel={autoRotateEnabled ? "التدوير التلقائي مفعل" : "التدوير التلقائي متوقف"}>
-                    <MaterialIcons name="screen-rotation" size={20} color={autoRotateEnabled ? colors.background : colors.text} />
+                  <Pressable onPress={rotateVideo} onLongPress={flipOrientationManually} style={[styles.quickIcon, { display: showTool("rotate") ? "flex" : "none" }, { backgroundColor: videoSettings.toolbarButtonColor, borderColor: videoSettings.toolbarBorderColor }, autoRotateEnabled && styles.quickIconActive]} accessibilityLabel={autoRotateEnabled ? "التدوير التلقائي مفعل" : "التدوير التلقائي متوقف"}>
+                    <MaterialIcons name={autoRotateEnabled ? "screen-rotation" : "screen-lock-rotation"} size={20} color={autoRotateEnabled ? colors.background : colors.text} />
                   </Pressable>
                   <Pressable onPress={() => setControlsLocked((locked) => !locked)} style={[styles.quickIcon, { display: showTool("lock") ? "flex" : "none" }, { backgroundColor: videoSettings.toolbarButtonColor, borderColor: videoSettings.toolbarBorderColor }, controlsLocked && styles.quickIconActive]}>
                     <MaterialIcons name={controlsLocked ? "lock" : "lock-open"} size={20} color={controlsLocked ? colors.background : colors.text} />
@@ -2649,6 +2796,21 @@ const styles = StyleSheet.create({
   },
   infoLabel: { color: colors.muted, fontSize: 12, fontWeight: "700" },
   infoValue: { flex: 1, color: colors.text, fontSize: 12, fontWeight: "800", textAlign: "left" },
+  hdEnhanceBadge: {
+    position: "absolute",
+    top: 72,
+    left: 16,
+    zIndex: 5,
+    elevation: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 10,
+    backgroundColor: "rgba(46, 197, 255, 0.92)",
+    flexDirection: "row-reverse",
+    alignItems: "center",
+    gap: 4,
+  },
+  hdEnhanceBadgeText: { color: "#06101A", fontSize: 10, fontWeight: "900" },
 });
 
 

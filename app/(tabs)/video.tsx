@@ -1,7 +1,8 @@
 import MaterialIcons from "@expo/vector-icons/MaterialIcons";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import * as Sharing from "expo-sharing";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useFocusEffect } from "@react-navigation/native";
 import { Alert, BackHandler, FlatList, Image, Modal, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 
 import { Artwork, colors, EmptyState, formatDuration, MediaRow, ActivePlayingBadge } from "@/components/remo-ui";
@@ -35,8 +36,8 @@ export default function VideoScreen() {
   const [view, setView] = useState<VideoView>("grid");
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<MediaSort>("recent");
-  const [selectedFolder, setSelectedFolder] = useState<Folder | null>(null);
-  const [selectedPlaylist, setSelectedPlaylist] = useState<VideoPlaylist | null>(null);
+  const [selectedFolderPath, setSelectedFolderPath] = useState<string | null>(null);
+  const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
   const [playlistTarget, setPlaylistTarget] = useState<MediaItem | null>(null);
   const [newPlaylistName, setNewPlaylistName] = useState("");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -50,29 +51,35 @@ export default function VideoScreen() {
     ...playlist,
     items: playlist.itemIds.map((id) => items.find((item) => item.id === id)).filter((item): item is MediaItem => item?.mediaType === "video"),
   })).filter((playlist) => playlist.items.length > 0), [items, playlists]);
+  const selectedFolder = useMemo(() => (selectedFolderPath ? folders.find((f) => f.path === selectedFolderPath) ?? null : null), [folders, selectedFolderPath]);
+  const selectedPlaylist = useMemo(() => (selectedPlaylistId ? videoPlaylists.find((p) => p.id === selectedPlaylistId) ?? null : null), [videoPlaylists, selectedPlaylistId]);
+  useFocusEffect(
+    useCallback(() => {
+      void refreshDeviceLibrary({ silent: true });
+    }, [refreshDeviceLibrary])
+  );
 
 
   useEffect(() => {
-    if (!selectedFolder && !selectedPlaylist) return;
+    if (!selectedFolderPath && !selectedPlaylistId) return;
     const sub = BackHandler.addEventListener("hardwareBackPress", () => {
-      if (selectedFolder) { setSelectedFolder(null); return true; }
-      if (selectedPlaylist) { setSelectedPlaylist(null); return true; }
+      if (selectedFolderPath) { setSelectedFolderPath(null); return true; }
+      if (selectedPlaylistId) { setSelectedPlaylistId(null); return true; }
       return false;
     });
     return () => sub.remove();
-  }, [selectedFolder, selectedPlaylist]);
+  }, [selectedFolderPath, selectedPlaylistId]);
   useEffect(() => {
     if (!folderPath) return;
     const folder = folders.find((candidate) => candidate.path === folderPath);
     if (!folder) return;
     setView("folders");
-    setSelectedPlaylist(null);
-    setSelectedFolder(folder);
+    setSelectedPlaylistId(null);
+    setSelectedFolderPath(folder.path);
   }, [folderPath, folders]);
   const openVideo = async (item: MediaItem, source = matchingVideos, originFolderPath?: string) => {
-    const request = ++openRequestRef.current;
-    await playItem(item, source);
-    if (request !== openRequestRef.current) return;
+    openRequestRef.current += 1;
+    void playItem(item, source);
     const route = originFolderPath ? `/player/video?folderPath=${encodeURIComponent(originFolderPath)}` : "/player/video";
     router.push(route as never);
   };
@@ -104,8 +111,8 @@ export default function VideoScreen() {
   };
   const deleteSelected = () => Alert.alert("حذف الملفات", `هل تريد حذف ${selectedIds.size} ملف؟`, [{ text: "إلغاء", style: "cancel" }, { text: "حذف", style: "destructive", onPress: async () => { await deleteMediaItems([...selectedIds]); setSelectedIds(new Set()); } }]);
 
-  if (selectedFolder) return <FolderDetail folder={selectedFolder} onBack={() => setSelectedFolder(null)} onOpenVideo={(item) => openVideo(item, selectedFolder.items, selectedFolder.path)} />;
-  if (selectedPlaylist) return <PlaylistDetail playlist={selectedPlaylist} onBack={() => setSelectedPlaylist(null)} onOpenVideo={(item) => openVideo(item, selectedPlaylist.items)} />;
+  if (selectedFolder) return <FolderDetail folder={selectedFolder} onBack={() => setSelectedFolderPath(null)} onOpenVideo={(item) => openVideo(item, selectedFolder.items, selectedFolder.path)} />;
+  if (selectedPlaylist) return <PlaylistDetail playlist={selectedPlaylist} onBack={() => setSelectedPlaylistId(null)} onOpenVideo={(item) => openVideo(item, selectedPlaylist.items)} />;
 
   return <ScreenContainer className="px-0">
     {selectedIds.size ? <SelectionToolbar count={selectedIds.size} onClose={() => setSelectedIds(new Set())} onShare={() => void shareSelected()} onDelete={deleteSelected} /> : null}
@@ -129,11 +136,11 @@ export default function VideoScreen() {
         if (view === "folders") {
           const folder = item as unknown as Folder;
           const isCurrent = Boolean(currentItem && folder.items.some((it) => it.id === currentItem.id || it.uri === currentItem.uri));
-          return <FolderRow folder={folder} isCurrent={isCurrent} onPress={() => setSelectedFolder(folder)} />;
+          return <FolderRow folder={folder} isCurrent={isCurrent} onPress={() => setSelectedFolderPath(folder.path)} />;
         }
         const pl = item as unknown as VideoPlaylist;
         const isCurrent = Boolean(currentItem && pl.items.some((it) => it.id === currentItem.id || it.uri === currentItem.uri));
-        return <PlaylistRow playlist={pl} isCurrent={isCurrent} onPress={() => setSelectedPlaylist(pl)} />;
+        return <PlaylistRow playlist={pl} isCurrent={isCurrent} onPress={() => setSelectedPlaylistId(pl.id)} />;
       }}
       ListHeaderComponent={<>
         <View style={styles.header}>

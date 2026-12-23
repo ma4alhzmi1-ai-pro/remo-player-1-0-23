@@ -39,4 +39,11 @@ describe("video settings normalization and helpers", () => {
     const last = nextQuickFrameAspect("screen");
     expect(last.frameAspect).toBe("16:9");
   });
+  it("defaults orientationMode to auto and enables auto low-res enhancement", () => {
+    expect(DEFAULT_VIDEO_SETTINGS.orientationMode).toBe("auto");
+    expect(DEFAULT_VIDEO_SETTINGS.autoUpscaleLowResEnabled).toBe(true);
+    expect(DEFAULT_VIDEO_SETTINGS.autoPlayNext).toBe(true);
+    expect(normalizeVideoSettings({ orientationMode: "portrait" }).orientationMode).toBe("portrait");
+    expect(normalizeVideoSettings({ resumeMode: "auto" }).resumeMode).toBe("auto");
+  });
 });
