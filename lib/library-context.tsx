@@ -4,7 +4,7 @@ import * as DocumentPicker from "expo-document-picker";
 import { Directory, File, Paths } from "expo-file-system";
 import * as Sharing from "expo-sharing";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { AppState, Platform } from "react-native";
+import { Alert, AppState, Platform } from "react-native";
 
 import { cleanOrphanedCacheFiles } from "@/lib/cache-cleaner";
 import { inferMediaKind, mergeMediaItems, parseArtistAndTitle } from "@/lib/media-utils";
@@ -72,6 +72,7 @@ type LibraryContextValue = {
   removeItemFromPlaylist: (playlistId: string, itemId: string) => Promise<void>;
   deletePlaylist: (playlistId: string) => Promise<void>;
   deleteMediaItems: (itemIds: string[]) => Promise<number>;
+  deleteMediaItem: (id: string) => Promise<void>;
   updateMediaItem: (itemId: string, changes: Partial<Pick<MediaItem, "title" | "artist" | "album" | "thumbnailUri" | "lyrics" | "isFavorite">>) => Promise<void>;
   exportPlaylistBackup: () => Promise<boolean>;
   importPlaylistBackup: () => Promise<number>;
@@ -93,6 +94,31 @@ async function persistImportedFile(asset: DocumentPicker.DocumentPickerAsset) {
   }
 }
 
+/**
+ * Vault storage is app-private and is not indexed by Gallery/MediaStore.
+ * Delete the source only after the private copy succeeds.
+ */
+async function moveIntoSecureVault(asset: DocumentPicker.DocumentPickerAsset): Promise<string | null> {
+  if (Platform.OS === "web") return asset.uri;
+  const vaultDirectory = new Directory(Paths.document, "remo-player-secure");
+  if (!vaultDirectory.exists) vaultDirectory.create({ idempotent: true, intermediates: true });
+  const filename = asset.name.replace(/[^\w.()-]+/g, "_");
+  const destination = new File(vaultDirectory, `${Date.now()}-${filename}`);
+  try {
+    const source = new File(asset.uri);
+    source.copy(destination);
+    if (source.uri !== destination.uri) source.delete();
+    return destination.uri;
+  } catch {
+    try {
+      if (destination.exists) destination.delete();
+    } catch {
+      // Best-effort cleanup of a partial vault copy.
+    }
+    return null;
+  }
+}
+
 export function LibraryProvider({ children }: { children: ReactNode }) {
   const [items, setItems] = useState<MediaItem[]>([]);
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
@@ -102,6 +128,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   const [hideSecureFolder, setHideSecureFolderState] = useState(true);
   const [hasSecurePin, setHasSecurePin] = useState(false);
   const refreshInFlightRef = useRef<Promise<boolean> | null>(null);
+  const refreshGenerationRef = useRef(0);
 
   useEffect(() => {
     const hydrate = async () => {
@@ -141,6 +168,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
 
   const refreshDeviceLibrary = useCallback(async () => {
     if (refreshInFlightRef.current) return refreshInFlightRef.current;
+    const generation = ++refreshGenerationRef.current;
     const task = (async () => {
       const MediaLibrary = getMediaLibrary();
       if (!MediaLibrary) return false;
@@ -173,11 +201,11 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
         getAllAssets(MediaLibrary.MediaType.video),
       ]);
 
-      const asMediaItem = async (asset: (typeof audioAssets)[number]): Promise<MediaItem> => {
+      const asMediaItem = async (asset: (typeof audioAssets)[number], enrich = true): Promise<MediaItem> => {
         const parsed = parseArtistAndTitle(asset.filename);
         const isVideo = asset.mediaType === "video";
         let uri = asset.uri;
-        try {
+        if (enrich) try {
           const info = await MediaLibrary.getAssetInfoAsync(asset);
           uri = info.localUri ?? asset.uri;
         } catch {
@@ -192,17 +220,24 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
           duration: Math.max(0, asset.duration ?? 0),
           mediaType: isVideo ? "video" : "audio",
           addedAt: asset.modificationTime || asset.creationTime || Date.now(),
-          thumbnailUri: isVideo
+          thumbnailUri: !enrich ? undefined : isVideo
             ? await createVideoThumbnail(uri, asset.duration ?? 0)
             : await resolveAudioThumbnail(asset.id, uri),
         };
       };
 
-        const scanned = await mapWithConcurrency([...audioAssets, ...videoAssets], asMediaItem);
-        // Device assets are authoritative. Replace the old device subset so deleted
-        // and moved files disappear from the old location immediately. Imported
-        // files remain because they are app-owned, not part of the device scan.
-        setItems((current) => mergeMediaItems(current.filter((item) => !item.id.startsWith("device:")), scanned));
+        const allAssets = [...audioAssets, ...videoAssets];
+        const immediateItems = await mapWithConcurrency(allAssets, (asset) => asMediaItem(asset, false), 12);
+        // Publish the index before thumbnail and localUri enrichment so a newly
+        // added file is playable immediately instead of waiting on every asset.
+        setItems((current) => mergeMediaItems(current.filter((item) => !item.id.startsWith("device:")), immediateItems));
+        void mapWithConcurrency(allAssets, asMediaItem, 4).then((enriched) => {
+          if (generation !== refreshGenerationRef.current) return;
+          setItems((current) => {
+            const byId = new Map(enriched.map((item) => [item.id, item]));
+            return current.map((item) => byId.has(item.id) ? { ...item, ...byId.get(item.id) } : item);
+          });
+        });
         return true;
       } catch {
         return false;
@@ -225,11 +260,10 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     const subscription = AppState.addEventListener("change", (state) => {
       if (state === "active") void refreshDeviceLibrary();
     });
-    // Android emits a MediaLibrary change event for most add/delete/move
-    // operations. Keep the active poll as a compatibility fallback because
-    // older Android versions and some SD-card providers do not emit it.
     const mediaSubscription = MediaLibrary?.addListener?.(() => refreshWhenActive());
-    const interval = setInterval(refreshWhenActive, 8_000);
+    // MediaLibrary has no reliable cross-device file watcher on all Android
+    // versions. A light active-app poll catches add/delete/move operations.
+    const interval = setInterval(refreshWhenActive, 4_000);
     return () => {
       subscription.remove();
       mediaSubscription?.remove();
@@ -267,12 +301,15 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const importSecureFiles = useCallback(async () => {
-    const result = await DocumentPicker.getDocumentAsync({ type: "*/*", multiple: true, copyToCacheDirectory: true });
+    // Keep the provider URI so Android can delete the selected original after
+    // the app-private vault copy succeeds. A cache copy would leave the original visible.
+    const result = await DocumentPicker.getDocumentAsync({ type: "*/*", multiple: true, copyToCacheDirectory: false });
     if (result.canceled) return 0;
     const imported = (await Promise.all(result.assets.map(async (asset): Promise<MediaItem | null> => {
       const mediaType = inferMediaKind(asset.name, asset.mimeType);
       if (!mediaType) return null;
-      const persistentUri = await persistImportedFile(asset);
+      const persistentUri = await moveIntoSecureVault(asset);
+      if (!persistentUri) return null;
       const parsed = parseArtistAndTitle(asset.name);
       return { id: `secure:${persistentUri}:${asset.lastModified ?? Date.now()}`, title: parsed.title, artist: mediaType === "video" ? "فيديو آمن" : parsed.artist, album: "المجلد الآمن", uri: persistentUri, duration: 0, mediaType, addedAt: asset.lastModified ?? Date.now(), thumbnailUri: mediaType === "video" ? await createVideoThumbnail(persistentUri) : undefined };
     }))).filter((item): item is MediaItem => item !== null);
@@ -337,6 +374,25 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   const deletePlaylist = useCallback(async (playlistId: string) => {
     setPlaylists((current) => current.filter((playlist) => playlist.id !== playlistId));
   }, []);
+
+  const deleteMediaItem = useCallback(async (id: string) => {
+    const target = items.find((item) => item.id === id);
+    if (!target) return;
+    try {
+      if (target.uri.startsWith("file://")) {
+        try { new File(target.uri).delete(); } catch {}
+      }
+      const MediaLibrary = getMediaLibrary();
+      if (MediaLibrary && target.id.startsWith("device:")) {
+        await MediaLibrary.deleteAssetsAsync([target.id.slice("device:".length)]).catch(() => undefined);
+      }
+    } catch (error) {
+      console.warn("Delete file error:", error);
+    }
+    const next = items.filter((item) => item.id !== id);
+    setItems(next);
+    Alert.alert("تم الحذف بنجاح", `حُذف الملف "${target.title || "الوسائط"}" نهائياً من ذاكرة الهاتف.`);
+  }, [items]);
 
   const deleteMediaItems = useCallback(async (itemIds: string[]) => {
     const selected = items.filter((item) => itemIds.includes(item.id));
@@ -417,6 +473,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     removeItemFromPlaylist,
     deletePlaylist,
     deleteMediaItems,
+    deleteMediaItem,
     updateMediaItem,
     exportPlaylistBackup,
     importPlaylistBackup,

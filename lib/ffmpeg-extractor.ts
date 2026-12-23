@@ -49,6 +49,10 @@ export type ExtractionOptions = {
   signal?: { aborted: boolean };
 };
 
+// Converted legacy videos are disposable cache entries, not a second media
+// library. Keep a bounded cache so repeated playback cannot consume gigabytes.
+export const EXTRACTION_CACHE_LIMIT_BYTES = 384 * 1024 * 1024;
+
 // Formats that frequently fail ExoPlayer's DefaultExtractorsFactory or native codecs with 'Source error'
 export const legacyExtractorFormats = new Set([
   "flv",
@@ -132,6 +136,33 @@ export async function checkExtractedCache(sourceUri: string): Promise<string | n
     return null;
   } catch {
     return null;
+  }
+}
+
+/** Evicts the oldest extracted videos until the disposable cache is bounded. */
+export async function enforceExtractionCacheLimit(protectedUri?: string): Promise<void> {
+  try {
+    const fs = getFileSystem();
+    const baseDir = fs.cacheDirectory;
+    if (!baseDir) return;
+    const names = (await fs.readDirectoryAsync(baseDir).catch(() => [] as string[]))
+      .filter((name: string) => name.startsWith("remo-extracted-") && name.endsWith(".mp4"));
+    const entries: { uri: string; size: number; modified: number }[] = [];
+    for (const name of names) {
+      const uri = `${baseDir}${name}`;
+      const info = await fs.getInfoAsync(uri).catch(() => ({ exists: false }));
+      if (info.exists) entries.push({ uri, size: info.size ?? 0, modified: info.modificationTime ?? 0 });
+    }
+    let total = entries.reduce((sum, entry) => sum + entry.size, 0);
+    if (total <= EXTRACTION_CACHE_LIMIT_BYTES) return;
+    entries.sort((a, b) => a.modified - b.modified);
+    for (const entry of entries) {
+      if (total <= EXTRACTION_CACHE_LIMIT_BYTES || entry.uri === protectedUri) continue;
+      await fs.deleteAsync(entry.uri, { idempotent: true }).catch(() => undefined);
+      total -= entry.size;
+    }
+  } catch {
+    // Cache eviction must never interrupt playback.
   }
 }
 
@@ -398,6 +429,7 @@ export async function extractAndPrepareVideo(
         percent: 100,
         stage: "اكتمل الاستخراج بنجاح! جاهز للتشغيل.",
       });
+      void enforceExtractionCacheLimit(outputUri);
 
       return {
         success: true,

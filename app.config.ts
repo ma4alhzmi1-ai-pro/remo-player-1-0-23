@@ -42,7 +42,7 @@ const config: ExpoConfig = {
   name: env.appName,
   slug: env.appSlug,
   owner: "alhzmi",
-  version: "1.0.70",
+  version: "1.0.79",
   orientation: "default",
   icon: "./assets/images/icon.png",
   scheme: env.scheme,
@@ -65,13 +65,14 @@ const config: ExpoConfig = {
     edgeToEdgeEnabled: true,
     predictiveBackGestureEnabled: false,
     package: env.androidPackage,
-    versionCode: 70,
+    versionCode: 79,
     permissions: [
       "READ_EXTERNAL_STORAGE",
       "WRITE_EXTERNAL_STORAGE",
       "READ_MEDIA_AUDIO",
       "READ_MEDIA_VIDEO",
       "READ_MEDIA_IMAGES",
+      "WRITE_SETTINGS",
     ],
     intentFilters: [
       {
@@ -97,6 +98,7 @@ const config: ExpoConfig = {
     "expo-asset",
     "expo-font",
     "expo-web-browser",
+    "expo-brightness",
     [
       "expo-audio",
       {
@@ -114,7 +116,6 @@ const config: ExpoConfig = {
     ],
     "expo-document-picker",
     "expo-image-picker",
-    "expo-brightness",
     [
       "expo-screen-orientation",
       {
@@ -126,6 +127,14 @@ const config: ExpoConfig = {
       {
         supportsBackgroundPlayback: true,
         supportsPictureInPicture: true,
+      },
+    ],
+    [
+      "react-native-google-cast",
+      {
+        androidReceiverAppId: "CC1AD845",
+        androidPlayServicesCastFrameworkVersion: "22.1.0",
+        expandedController: true,
       },
     ],
     [

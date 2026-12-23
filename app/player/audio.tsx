@@ -4,6 +4,7 @@ import {
   Image,
   ImageBackground,
   Pressable,
+  Animated,
   StyleSheet,
   Modal,
   BackHandler,
@@ -12,6 +13,8 @@ import {
   LayoutChangeEvent,
   ScrollView,
   TextInput,
+  Platform,
+  Linking,
 } from "react-native";
 import { useRouter, useLocalSearchParams } from "expo-router";
 import MaterialIcons from "@expo/vector-icons/MaterialIcons";
@@ -20,6 +23,8 @@ import { useRef, useState, useEffect, useMemo, useCallback } from "react";
 import * as Sharing from "expo-sharing";
 import * as ImagePicker from "expo-image-picker";
 import * as FileSystem from "expo-file-system/legacy";
+import * as IntentLauncher from "expo-intent-launcher";
+import * as MediaLibrary from "expo-media-library";
 
 import { formatDuration } from "@/components/remo-ui";
 import { ScreenContainer } from "@/components/screen-container";
@@ -27,6 +32,9 @@ import { usePlayer } from "@/lib/player-context";
 import { useLibrary } from "@/lib/library-context";
 import { resolveAudioThumbnail, saveCustomAudioArtwork } from "@/lib/audio-artwork";
 import { resolveAudioProgressSeek } from "@/lib/audio-progress";
+import { applyAbsoluteAudioBoost, getSystemMusicVolume, setSystemMusicVolume } from "@/lib/native-audio-controls";
+import { resolveLocalVolume } from "@/lib/video-gesture";
+import { activeLyricIndex, loadChromaShape, parseSyncedLyrics, saveChromaShape, type ChromaShape } from "@/lib/audio-visualizer";
 import {
   getStoredPlayerTheme,
   savePlayerThemeId,
@@ -85,17 +93,46 @@ export default function AudioPlayerScreen() {
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [scrubbingTime, setScrubbingTime] = useState(0);
   const [showLyricsOnDisc, setShowLyricsOnDisc] = useState(false);
+  const [chromaShape, setChromaShape] = useState<ChromaShape>("halo");
+  const chromaPulse = useRef(new Animated.Value(0)).current;
   const [sleepTimer, setSleepTimer] = useState<number | null>(null);
+  const [absoluteBoostEnabled, setAbsoluteBoostEnabled] = useState(false);
   const [progressBarWidth, setProgressBarWidth] = useState(0);
   const progressBarRef = useRef<View>(null);
   const progressLayout = useRef({ pageX: 0, width: 0 });
   const scrubCooldownRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrubbingTimeRef = useRef(0);
+  const pendingAudioSeekRef = useRef<{ target: number; expiresAt: number } | null>(null);
   const audioInitialTouchRef = useRef<{ startX: number; width: number; startTime: number }>({ startX: 0, width: 280, startTime: 0 });
+  const navigationBusyRef = useRef(false);
   const sleepTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [resolvedCoverArt, setResolvedCoverArt] = useState<string | null>(currentItem?.thumbnailUri || null);
   const [coverImageFailed, setCoverImageFailed] = useState(false);
+  const [systemVolume, setSystemVolume] = useState(1);
+  const [volumeHudVisible, setVolumeHudVisible] = useState(false);
+  const systemVolumeStartRef = useRef(1);
+  const systemVolumeRef = useRef(1);
+  const volumeGestureActiveRef = useRef(false);
+  const volumeGestureMovedRef = useRef(false);
+  const lastVolumeWriteRef = useRef(0);
+  const volumeHudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const syncedLyrics = useMemo(() => parseSyncedLyrics(currentItem?.lyrics), [currentItem?.lyrics]);
+  const pendingAudioSeek = pendingAudioSeekRef.current;
+  const effectiveTime = isScrubbing
+    ? scrubbingTime
+    : pendingAudioSeek && Date.now() < pendingAudioSeek.expiresAt && Math.abs(currentTime - pendingAudioSeek.target) > 1.2
+      ? pendingAudioSeek.target
+      : currentTime;
+  useEffect(() => {
+    const pending = pendingAudioSeekRef.current;
+    if (!pending) return;
+    if (Math.abs(currentTime - pending.target) <= 1.2 || Date.now() >= pending.expiresAt) {
+      pendingAudioSeekRef.current = null;
+    }
+  }, [currentTime]);
+
+  const activeSyncedLyric = activeLyricIndex(syncedLyrics, effectiveTime);
 
   useEffect(() => {
     let isMounted = true;
@@ -116,7 +153,7 @@ export default function AudioPlayerScreen() {
     return () => {
       isMounted = false;
     };
-  }, [currentItem]);
+  }, [currentItem, currentItem?.id, currentItem?.thumbnailUri, currentItem?.uri]);
 
   // Load saved theme and custom background on mount
   useEffect(() => {
@@ -125,6 +162,20 @@ export default function AudioPlayerScreen() {
       setCustomBgUri(customImageUri);
     });
   }, []);
+  useEffect(() => { void loadChromaShape().then(setChromaShape); }, []);
+  useEffect(() => {
+    chromaPulse.stopAnimation();
+    if (!isPlaying) {
+      chromaPulse.setValue(0);
+      return;
+    }
+    const pulse = Animated.loop(Animated.sequence([
+      Animated.timing(chromaPulse, { toValue: 1, duration: 420, useNativeDriver: true }),
+      Animated.timing(chromaPulse, { toValue: 0, duration: 420, useNativeDriver: true }),
+    ]));
+    pulse.start();
+    return () => pulse.stop();
+  }, [chromaPulse, isPlaying]);
 
   const activeThemePreset: PlayerThemePreset = useMemo(() => {
     return (
@@ -148,8 +199,56 @@ export default function AudioPlayerScreen() {
     (currentIndex >= 0 && currentIndex < playbackQueue.length - 1) ||
     repeatMode === "all" ||
     shuffle;
+  const navigateNext = useCallback(async () => {
+    if (navigationBusyRef.current) return;
+    navigationBusyRef.current = true;
+    try {
+      await playNext();
+    } finally {
+      navigationBusyRef.current = false;
+    }
+  }, [playNext]);
+  const navigatePrevious = useCallback(async () => {
+    if (navigationBusyRef.current) return;
+    navigationBusyRef.current = true;
+    try {
+      await playPrevious();
+    } finally {
+      navigationBusyRef.current = false;
+    }
+  }, [playPrevious]);
 
   const isFavorite = Boolean(currentItem?.isFavorite);
+
+  const toggleAbsoluteBoost = () => {
+    const next = !absoluteBoostEnabled;
+    setAbsoluteBoostEnabled(next);
+    const targetVol = next ? 1.5 : 1.0;
+    systemVolumeRef.current = targetVol;
+    setSystemVolume(targetVol);
+    setVolumeHudVisible(true);
+    if (volumeHudTimerRef.current) clearTimeout(volumeHudTimerRef.current);
+    volumeHudTimerRef.current = setTimeout(() => setVolumeHudVisible(false), 1200);
+    void applyAbsoluteAudioBoost({ enabled: next, gainLevel: next ? 100 : 0, clarityBoost: next });
+    void setSystemMusicVolume(targetVol, true);
+    Alert.alert(
+      "معالج تعزيز الصوت البرمجي (Volume Booster)",
+      next
+        ? "تم تفعيل وحدة معالجة الصوت (LoudnessEnhancer) برمجياً عبر Android Audio Manager لرفع الصوت الفعلي للنظام إلى 150% مع ربطه بأزرار الهاتف."
+        : "تم إيقاف تعزيز الصوت وإعادة مستوى صوت النظام إلى المستوى القياسي 100%."
+    );
+  };
+
+  const applyDirectVolumeBoost = (level: number) => {
+    const safe = Math.max(0, Math.min(2.0, level));
+    systemVolumeRef.current = safe;
+    setSystemVolume(safe);
+    setAbsoluteBoostEnabled(safe > 1.0);
+    setVolumeHudVisible(true);
+    if (volumeHudTimerRef.current) clearTimeout(volumeHudTimerRef.current);
+    volumeHudTimerRef.current = setTimeout(() => setVolumeHudVisible(false), 1200);
+    void setSystemMusicVolume(safe, true);
+  };
 
   const exitAudio = useCallback(() => {
     showMiniPlayer();
@@ -221,6 +320,7 @@ export default function AudioPlayerScreen() {
             clearTimeout(scrubCooldownRef.current);
             scrubCooldownRef.current = null;
           }
+          pendingAudioSeekRef.current = null;
           setIsScrubbing(true);
           const barW = progressBarWidth > 0 ? progressBarWidth : 280;
           const localX = Math.max(0, Math.min(barW, evt.nativeEvent.locationX));
@@ -231,39 +331,110 @@ export default function AudioPlayerScreen() {
           setScrubbingTime(targetTime);
         },
         onPanResponderMove: (_evt, gestureState) => {
-          const { width: barW, startTime } = audioInitialTouchRef.current;
+          const { width: barW, startX } = audioInitialTouchRef.current;
           const total = duration || 0;
-          // LTR: يميناً يقدم التشغيل ويساراً يرجعه، حسب حركة الإصبع مباشرة.
-          const targetTime = total > 0 ? Math.max(0, Math.min(total, startTime + (gestureState.dx / barW) * total)) : 0;
+          // Track RTL is locked via direction: "ltr": finger moves right -> localX increases -> time decreases; finger moves left -> localX decreases -> time increases.
+          const currentLocalX = Math.max(0, Math.min(barW, startX + gestureState.dx));
+          const targetTime = resolveAudioProgressSeek(currentLocalX, barW, total) ?? 0;
 
           scrubbingTimeRef.current = targetTime;
           setScrubbingTime(targetTime);
         },
         onPanResponderRelease: (_evt, gestureState) => {
-          const { width: barW, startTime } = audioInitialTouchRef.current;
+          const { width: barW, startX } = audioInitialTouchRef.current;
           const total = duration || 0;
-          const targetTime = total > 0 ? Math.max(0, Math.min(total, startTime + (gestureState.dx / barW) * total)) : 0;
+          const currentLocalX = Math.max(0, Math.min(barW, startX + gestureState.dx));
+          const targetTime = resolveAudioProgressSeek(currentLocalX, barW, total) ?? 0;
 
           scrubbingTimeRef.current = targetTime;
           setScrubbingTime(targetTime);
+          pendingAudioSeekRef.current = { target: targetTime, expiresAt: Date.now() + 950 };
           void seekTo(targetTime);
 
           if (scrubCooldownRef.current) clearTimeout(scrubCooldownRef.current);
           scrubCooldownRef.current = setTimeout(() => {
             setIsScrubbing(false);
-          }, 250);
+          }, 120);
         },
         onPanResponderTerminate: () => {
           const targetTime = scrubbingTimeRef.current;
+          pendingAudioSeekRef.current = { target: targetTime, expiresAt: Date.now() + 950 };
           void seekTo(targetTime);
           if (scrubCooldownRef.current) clearTimeout(scrubCooldownRef.current);
           scrubCooldownRef.current = setTimeout(() => {
             setIsScrubbing(false);
-          }, 250);
+          }, 120);
         },
       }),
     [duration, progressBarWidth, seekTo]
   );
+
+  const volumeResponder = useMemo(() => PanResponder.create({
+    onStartShouldSetPanResponder: () => false,
+    onMoveShouldSetPanResponder: (_, gesture) => Math.abs(gesture.dy) > 10 && Math.abs(gesture.dy) > Math.abs(gesture.dx),
+    onMoveShouldSetPanResponderCapture: (_, gesture) => Math.abs(gesture.dy) > 10 && Math.abs(gesture.dy) > Math.abs(gesture.dx),
+    onPanResponderGrant: () => {
+      volumeGestureActiveRef.current = true;
+      volumeGestureMovedRef.current = false;
+      systemVolumeStartRef.current = systemVolumeRef.current;
+      void getSystemMusicVolume().then((value) => {
+        if (value === null || volumeGestureMovedRef.current) return;
+        systemVolumeStartRef.current = value;
+        systemVolumeRef.current = value;
+        setSystemVolume(value);
+      });
+    },
+    onPanResponderMove: (_, gesture) => {
+      if (Math.abs(gesture.dy) > 6) volumeGestureMovedRef.current = true;
+      const next = resolveLocalVolume(systemVolumeStartRef.current, gesture.dy, 360, 2.0);
+      if (next === null) return;
+      systemVolumeRef.current = next;
+      setSystemVolume(next);
+      setVolumeHudVisible(true);
+      if (volumeHudTimerRef.current) clearTimeout(volumeHudTimerRef.current);
+      volumeHudTimerRef.current = setTimeout(() => setVolumeHudVisible(false), 950);
+      const now = Date.now();
+      if (now - lastVolumeWriteRef.current >= 70) {
+        lastVolumeWriteRef.current = now;
+        void setSystemMusicVolume(next, true).then((applied) => {
+          if (applied === null) return;
+          systemVolumeRef.current = applied;
+          setSystemVolume(applied);
+        });
+      }
+    },
+    onPanResponderRelease: () => {
+      void setSystemMusicVolume(systemVolumeRef.current, true).then((applied) => {
+        if (applied === null) return;
+        systemVolumeRef.current = applied;
+        setSystemVolume(applied);
+      });
+      volumeGestureActiveRef.current = false;
+      volumeGestureMovedRef.current = false;
+    },
+    onPanResponderTerminate: () => {
+      volumeGestureActiveRef.current = false;
+      volumeGestureMovedRef.current = false;
+    },
+  }), []);
+
+  useEffect(() => {
+    if (Platform.OS !== "android") return;
+    let cancelled = false;
+    const sync = async () => {
+      if (volumeGestureActiveRef.current) return;
+      const value = await getSystemMusicVolume();
+      if (cancelled || value === null) return;
+      systemVolumeRef.current = value;
+      setSystemVolume(value);
+    };
+    void sync();
+    const interval = setInterval(() => void sync(), 250);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, []);
 
   const onProgressBarLayout = (event: LayoutChangeEvent) => {
     const width = event.nativeEvent.layout.width;
@@ -338,11 +509,38 @@ export default function AudioPlayerScreen() {
   };
 
   // Use as Ringtone
-  const handleSetAsRingtone = () => {
+  const handleSetAsRingtone = async () => {
+    if (!currentItem) return;
+    try {
+      const perm = await MediaLibrary.getPermissionsAsync();
+      const granted = perm.granted ? true : (await MediaLibrary.requestPermissionsAsync()).granted;
+      if (granted && currentItem.uri.startsWith("file://")) {
+        const asset = await MediaLibrary.createAssetAsync(currentItem.uri).catch(() => null);
+        if (asset) {
+          const album = await MediaLibrary.getAlbumAsync("Ringtones").catch(() => null);
+          if (album) await MediaLibrary.addAssetsToAlbumAsync([asset], album, false).catch(() => undefined);
+          else await MediaLibrary.createAlbumAsync("Ringtones", asset, false).catch(() => undefined);
+        }
+      }
+    } catch {
+      // Optional copy to Ringtones album
+    }
     Alert.alert(
       "استخدام كنغمة رنين",
-      `يمكنك استخدام "${currentItem?.title || "الأغنية"}" كنغمة رنين لهاتفك:\n\n1. اذهب إلى إعدادات الهاتف > الأصوات والاهتزاز > نغمة الرنين.\n2. اختر إضافة نغمة مخصصة وحدد هذا الملف.\nمسار الملف:\n${currentItem?.uri || ""}`,
-      [{ text: "حسناً" }]
+      `المسار جاهز: "${currentItem.title || "الأغنية"}". اضغط "فتح إعدادات الصوت" لاختياره فوراً كنغمة رنين في نظام Android.`,
+      [
+        { text: "إلغاء", style: "cancel" },
+        {
+          text: "فتح إعدادات الصوت",
+          onPress: () => {
+            if (Platform.OS === "android") {
+              void IntentLauncher.startActivityAsync("android.settings.SOUND_SETTINGS").catch(() => void Linking.openSettings());
+            } else {
+              void Linking.openSettings();
+            }
+          },
+        },
+      ]
     );
   };
 
@@ -426,7 +624,6 @@ export default function AudioPlayerScreen() {
     );
   }
 
-  const effectiveTime = isScrubbing ? scrubbingTime : currentTime;
   const progressPercent = duration > 0 ? Math.min(100, (effectiveTime / duration) * 100) : 0;
 
   return (
@@ -570,11 +767,21 @@ export default function AudioPlayerScreen() {
                 iconColor="#E91E63"
                 onPress={() => {
                   setPopupMenuVisible(false);
-                  handleSetAsRingtone();
+                  void handleSetAsRingtone();
                 }}
               />
 
-              {/* Item 6: مؤثرات صوتية */}
+              {/* Item 5.5: الصوت المطلق المعزز */}
+              <PopupMenuItem
+                label={absoluteBoostEnabled ? "إيقاف الصوت المطلق" : "الصوت المطلق المعزز"}
+                iconName="volume-up"
+                iconColor="#00F2FE"
+                onPress={() => {
+                  setPopupMenuVisible(false);
+                  toggleAbsoluteBoost();
+                }}
+              />
+                            {/* Item 6: مؤثرات صوتية */}
               <PopupMenuItem
                 label="مؤثرات صوتية"
                 iconName="tune"
@@ -614,7 +821,16 @@ export default function AudioPlayerScreen() {
         {/* Main Body */}
         <View style={styles.body}>
           {/* Circular Vinyl / Album Disc Artwork */}
-          <View style={styles.discSection}>
+          <View {...volumeResponder.panHandlers} style={styles.discSection} accessibilityLabel={`مستوى صوت النظام ${Math.round(systemVolume * 100)} بالمئة`}>
+            {volumeHudVisible ? (
+              <View pointerEvents="none" style={[styles.volumeToast, systemVolume > 1.0 && styles.volumeToastBoost]}>
+                <MaterialIcons name={systemVolume > 1.0 ? "bolt" : "volume-up"} size={18} color={systemVolume > 1.0 ? "#F59E0B" : "#00F2FE"} />
+                <Text style={[styles.volumeToastText, systemVolume > 1.0 && styles.volumeToastTextBoost]}>
+                  {systemVolume > 1.0 ? `⚡ تعزيز الصوت (Booster): ${Math.round(systemVolume * 100)}%` : `صوت النظام: ${Math.round(systemVolume * 100)}%`}
+                </Text>
+              </View>
+            ) : null}
+            <Animated.View pointerEvents="none" style={[styles.chromaPulse, chromaShape === "bars" && styles.chromaBars, chromaShape === "rings" && styles.chromaRings, { transform: [{ scale: chromaPulse.interpolate({ inputRange: [0, 1], outputRange: [0.94, 1.08] }) }], opacity: chromaPulse.interpolate({ inputRange: [0, 1], outputRange: [0.35, 1] }) }]} />
             <Pressable
               onPress={() => setShowLyricsOnDisc((prev) => !prev)}
               style={({ pressed }) => [styles.circularDiscWrapper, pressed && { opacity: 0.95 }]}
@@ -627,9 +843,7 @@ export default function AudioPlayerScreen() {
                     showsVerticalScrollIndicator={false}
                     contentContainerStyle={styles.lyricsScrollContent}
                   >
-                    <Text style={styles.lyricsBodyText}>
-                      {currentItem.lyrics || "لا توجد كلمات مرفقة حالياً.\nانقر على الخيارات لإضافة الكلمات."}
-                    </Text>
+                    {syncedLyrics.length > 0 ? syncedLyrics.map((line, index) => <Text key={`${line.time}-${index}`} style={[styles.lyricsBodyText, index === activeSyncedLyric && styles.lyricsActiveLine]}>{line.text}</Text>) : <Text style={styles.lyricsBodyText}>{currentItem.lyrics || "لا توجد كلمات مرفقة حالياً.\nانقر على الخيارات لإضافة الكلمات."}</Text>}
                   </ScrollView>
                   <Text style={styles.lyricsBackHint}>انقر للعودة لصورة الغلاف</Text>
                 </View>
@@ -711,7 +925,7 @@ export default function AudioPlayerScreen() {
           {/* Scrubber & Progress Bar */}
           <View style={styles.progressSection}>
             <View style={styles.timeRow}>
-              {/* Current time is shown on the left; the visual scrubber is LTR. */}
+              {/* RTL: يبدأ الزمن من اليمين ويتقدم المؤشر بصرياً نحو اليسار. */}
               <Text style={styles.timeText}>{formatDuration(effectiveTime)}</Text>
 
               {/* Scrubber Line - Smooth, Jitter-Free Seeking */}
@@ -724,11 +938,21 @@ export default function AudioPlayerScreen() {
               >
                 <View style={styles.progressTrack} pointerEvents="none">
                   <View style={[styles.progressFill, { width: `${progressPercent}%` }]} />
+                  {isScrubbing ? (
+                    <View
+                      style={[
+                        styles.scrubbingTooltip,
+                        { right: `${Math.max(4, Math.min(92, progressPercent))}%` },
+                      ]}
+                    >
+                      <Text style={styles.scrubbingTooltipText}>{formatDuration(effectiveTime)}</Text>
+                    </View>
+                  ) : null}
                   <View
                     style={[
                       styles.progressThumb,
                       isScrubbing && styles.progressThumbActive,
-                      { right: `${Math.max(0, Math.min(100, 100 - progressPercent))}%` },
+                      { right: `${Math.max(0, Math.min(100, progressPercent))}%` },
                     ]}
                   />
                 </View>
@@ -765,7 +989,7 @@ export default function AudioPlayerScreen() {
 
             {/* 3. Previous Track */}
             <Pressable
-              onPress={() => void playPrevious()}
+              onPress={() => void navigatePrevious()}
               disabled={!hasPrevious}
               style={({ pressed }) => [
                 styles.controlButton,
@@ -792,7 +1016,7 @@ export default function AudioPlayerScreen() {
 
             {/* 5. Next Track */}
             <Pressable
-              onPress={() => void playNext()}
+              onPress={() => void navigateNext()}
               disabled={!hasNext}
               style={({ pressed }) => [
                 styles.controlButton,
@@ -898,6 +1122,8 @@ export default function AudioPlayerScreen() {
                   </Pressable>
                 ))}
               </ScrollView>
+              <Text style={styles.presetsLabel}>شكل كروما النبض أثناء التشغيل:</Text>
+              <View style={styles.chromaChoiceRow}>{([{ id: "halo", label: "هالة", icon: "blur-on" }, { id: "bars", label: "أعمدة", icon: "equalizer" }, { id: "rings", label: "حلقات", icon: "radio-button-unchecked" }] as const).map((choice) => <Pressable key={choice.id} onPress={() => { setChromaShape(choice.id); void saveChromaShape(choice.id); }} style={[styles.chromaChoice, chromaShape === choice.id && styles.chromaChoiceActive]}><MaterialIcons name={choice.icon as keyof typeof MaterialIcons.glyphMap} size={20} color={chromaShape === choice.id ? "#050505" : "#00F2FE"} /><Text style={[styles.chromaChoiceText, chromaShape === choice.id && styles.chromaChoiceTextActive]}>{choice.label}</Text></Pressable>)}</View>
 
               {customBgUri && (
                 <Pressable
@@ -1255,6 +1481,9 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     paddingTop: 10,
   },
+  chromaPulse: { position: "absolute", width: 246, height: 246, borderRadius: 123, borderWidth: 4, borderColor: "#00F2FE", backgroundColor: "rgba(0,242,254,0.08)" },
+  chromaBars: { width: 260, height: 210, borderRadius: 24, borderWidth: 0, backgroundColor: "rgba(233,30,99,0.16)" },
+  chromaRings: { width: 270, height: 270, borderRadius: 135, borderWidth: 9, borderColor: "#E91E63", backgroundColor: "transparent" },
   circularDiscWrapper: {
     width: 260,
     height: 260,
@@ -1318,6 +1547,12 @@ const styles = StyleSheet.create({
     lineHeight: 22,
     textAlign: "center",
   },
+  lyricsActiveLine: { color: "#00F2FE", fontSize: 20, fontWeight: "900", textShadowColor: "rgba(0,242,254,0.55)", textShadowRadius: 10 },
+  chromaChoiceRow: { flexDirection: "row-reverse", gap: 8, paddingHorizontal: 18, marginBottom: 12 },
+  chromaChoice: { minHeight: 42, flex: 1, borderRadius: 14, backgroundColor: "rgba(255,255,255,0.08)", alignItems: "center", justifyContent: "center", gap: 4 },
+  chromaChoiceActive: { backgroundColor: "#00F2FE" },
+  chromaChoiceText: { color: "#FFFFFF", fontSize: 11, fontWeight: "900" },
+  chromaChoiceTextActive: { color: "#050505" },
   lyricsBackHint: {
     color: "rgba(255,255,255,0.5)",
     fontSize: 11,
@@ -1410,6 +1645,7 @@ const styles = StyleSheet.create({
   },
   timeRow: {
     flexDirection: "row",
+    direction: "ltr",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 10,
@@ -1427,12 +1663,14 @@ const styles = StyleSheet.create({
     height: 44,
     justifyContent: "center",
     position: "relative",
+    direction: "ltr",
   },
   progressTrack: {
     height: 5,
     backgroundColor: "rgba(255, 255, 255, 0.28)",
     borderRadius: 3,
     position: "relative",
+    direction: "ltr",
   },
   progressFill: {
     position: "absolute",
@@ -1468,10 +1706,31 @@ const styles = StyleSheet.create({
     elevation: 8,
     backgroundColor: "#00F2FE",
   },
+  volumeToastBoost: { backgroundColor: "rgba(35, 20, 5, 0.95)", borderColor: "#F59E0B" },
+  volumeToastTextBoost: { color: "#FBBF24", fontWeight: "900" },
+  volumeToast: {
+    position: "absolute",
+    top: 8,
+    zIndex: 20,
+    flexDirection: "row-reverse",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 14,
+    backgroundColor: "rgba(10, 5, 22, 0.9)",
+    borderWidth: 1,
+    borderColor: "rgba(0, 242, 254, 0.45)",
+  },
+  volumeToastText: {
+    color: "#FFFFFF",
+    fontSize: 13,
+    fontWeight: "800",
+  },
   scrubbingTooltip: {
     position: "absolute",
-    top: -30,
-    transform: [{ translateX: -22 }],
+    top: -34,
+    marginRight: -24,
     backgroundColor: "rgba(0, 242, 254, 0.95)",
     paddingHorizontal: 8,
     paddingVertical: 2,

@@ -44,8 +44,10 @@ type PlayerContextValue = {
 const PlayerContext = createContext<PlayerContextValue | null>(null);
 
 const lockScreenOptions = {
-  showSeekBackward: true,
-  showSeekForward: true,
+  // نثبت التخطيط الأساسي بثلاثة أزرار حتى لا تخفي Android السابق/التالي
+  // عندما تحدد مساحة الإشعار أو شاشة القفل عدد الأزرار المعروضة.
+  showSeekBackward: false,
+  showSeekForward: false,
   showSkipPrevious: true,
   showSkipNext: true,
 };
@@ -86,12 +88,25 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const remoteQueueActionRef = useRef<(action: "next" | "previous") => void>(() => undefined);
   const queueTransitionInFlightRef = useRef(false);
   const isAutoAdvancingRef = useRef(false);
+  const playRequestSerialRef = useRef(0);
   const currentItemRef = useRef<MediaItem | null>(null);
   const lastSnapshotSecondRef = useRef(0);
 
   useEffect(() => {
     currentItemRef.current = currentItem;
   }, [currentItem, videoPlayer]);
+
+  useEffect(() => {
+    const subscription = videoPlayer.addListener("playToEnd", () => {
+      const item = currentItemRef.current;
+      if (item?.mediaType !== "video" || repeatModeRef.current === "one" || isAutoAdvancingRef.current) return;
+      isAutoAdvancingRef.current = true;
+      void autoAdvanceRef.current(repeatModeRef.current === "all")
+        .then((advanced) => { if (!advanced) setIsPlaying(false); })
+        .finally(() => { isAutoAdvancingRef.current = false; });
+    });
+    return () => subscription.remove();
+  }, [videoPlayer]);
 
   useEffect(() => {
     repeatModeRef.current = repeatMode;
@@ -153,7 +168,8 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         lastSnapshotSecondRef.current = roundedSecond;
         void savePlaybackMemory({ itemId: item.id, position: status.currentTime || 0, updatedAt: Date.now() });
       }
-      if (status.didJustFinish && !player.loop) {
+      const reachedEnd = Boolean(status.duration && status.currentTime >= Math.max(0, status.duration - 0.15));
+      if ((status.didJustFinish || reachedEnd) && !player.loop) {
         const shouldWrap = repeatModeRef.current === "all";
         if (isAutoAdvancingRef.current) return;
         isAutoAdvancingRef.current = true;
@@ -166,9 +182,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       addListener: (event: string, listener: (event: { action?: string }) => void) => { remove: () => void };
     };
     const controlSubscription = nativeControlPlayer.addListener("mediaControlAction", ({ action }) => {
-      if (action === "next" || action === "previous") {
-        remoteQueueActionRef.current(action);
-      }
+      if (action === "next" || action === "previous") remoteQueueActionRef.current(action);
     });
     statusSubscriptionRef.current = {
       remove: () => {
@@ -179,6 +193,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const playItem = useCallback(async (item: MediaItem, sourceQueue?: MediaItem[]) => {
+    const requestSerial = ++playRequestSerialRef.current;
     const queue = buildPlaybackQueue(item, sourceQueue, items);
     setPlaybackQueue(queue);
     if (item.mediaType === "video") {
@@ -189,6 +204,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
         // خيار المستخدم يقرر الإيقاف عند انتقال التطبيق للخلفية، لكن جلسة
         // الصوت نفسها يجب أن تبقى مهيأة حتى لا يوقف Android المشغل قسراً.
         await prepareAudioSession(true);
+        if (requestSerial !== playRequestSerialRef.current) return;
         currentItemRef.current = item;
         setCurrentItem(item);
         setCurrentTime(0);
@@ -204,14 +220,16 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       releaseVideoPlayer();
       setMiniPlayerVisible(false);
       await prepareAudioSession(audioSession.allowBackgroundPlayback);
+      if (requestSerial !== playRequestSerialRef.current) return;
       let player = playerRef.current;
       if (!player) {
-        player = createAudioPlayer({ uri: item.uri }, { updateInterval: 300, keepAudioSessionActive: true });
+        player = createAudioPlayer({ uri: item.uri }, { updateInterval: 100, keepAudioSessionActive: true });
         playerRef.current = player;
         attachStatusListener(player);
       } else {
         player.replace({ uri: item.uri });
       }
+      if (requestSerial !== playRequestSerialRef.current) return;
       // لا تُفعّل هذه الجلسة للفيديو. وجودها للموسيقى فقط هو ما يبقي الصوت
       // عاملاً في الخلفية ويعرض بيانات المسار في شاشة القفل عند الخروج من التطبيق.
       if (audioSession.enableLockScreenControls) {
@@ -222,6 +240,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       // إعادة تشغيل المسار تبدأ من الصفر عند اختيار الملف من جديد.
       const resumeAt = 0;
       await player.seekTo(0);
+      if (requestSerial !== playRequestSerialRef.current) return;
       currentItemRef.current = item;
       setCurrentItem(item);
       lastSnapshotSecondRef.current = resumeAt;

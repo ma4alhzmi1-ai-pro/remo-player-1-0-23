@@ -26,7 +26,7 @@ import {
   AUDIO_QUALITY_OPTIONS,
   AUDIO_SAMPLE_RATE_OPTIONS,
 } from "@/lib/video-converter";
-import { isConvertibleFormat, extensionOf } from "@/lib/media-utils";
+import { extensionOf } from "@/lib/media-utils";
 import { ScreenContainer } from "@/components/screen-container";
 import { colors } from "@/components/remo-ui";
 import { usePlayer } from "@/lib/player-context";
@@ -79,7 +79,9 @@ export default function ConverterScreen() {
     try {
       const result = await DocumentPicker.getDocumentAsync({
         type: ["video/*", "*/*"],
-        copyToCacheDirectory: true,
+        // Keep the provider URI; copying a large source video into the app
+        // cache would temporarily double its storage footprint.
+        copyToCacheDirectory: false,
       });
 
       if (result.canceled || !result.assets || result.assets.length === 0) return;
