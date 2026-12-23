@@ -89,6 +89,14 @@ async function saveToPhoneMediaAlbum(outputUri: string, albumName: string): Prom
   return { saved: false, storagePath: outputUri };
 }
 
+async function finalizeStoredOutput(outputUri: string, mediaSaved: { saved: boolean; storagePath: string }): Promise<string> {
+  if (!mediaSaved.saved || !mediaSaved.storagePath || mediaSaved.storagePath === outputUri) return outputUri;
+  // MediaLibrary now owns the saved asset. Remove the private staging copy so
+  // each conversion does not consume the same space twice.
+  await FileSystem.deleteAsync(outputUri, { idempotent: true }).catch(() => undefined);
+  return mediaSaved.storagePath;
+}
+
 /**
  * يحوّل الفيديو إلى حاوية MP4 حقيقية عبر محرك Android MediaMuxer أو FFmpeg عند توفره.
  */
@@ -162,8 +170,9 @@ export async function convertVideoToMp4(
   onProgress?.({ percent: 100, stage: 'تم التحويل! جارٍ الحفظ في ذاكرة تخزين الهاتف...' });
 
   const mediaSaved = await saveToPhoneMediaAlbum(outputUri, 'REMO Converted');
+  const finalUri = await finalizeStoredOutput(outputUri, mediaSaved);
   return {
-    outputUri,
+    outputUri: finalUri,
     fileName: outputFileName,
     savedToPhoneStorage: mediaSaved.saved,
     storagePath: mediaSaved.storagePath,
@@ -287,8 +296,9 @@ export async function convertVideoToAudio(
   onProgress?.({ percent: 100, stage: 'اكتمل استخراج الصوت الحقيقي! جارٍ الحفظ في المكتبة...' });
 
   const mediaSaved = await saveToPhoneMediaAlbum(outputUri, 'REMO Audio');
+  const finalUri = await finalizeStoredOutput(outputUri, mediaSaved);
   return {
-    outputUri,
+    outputUri: finalUri,
     fileName: finalFileName,
     savedToPhoneStorage: mediaSaved.saved,
     storagePath: mediaSaved.storagePath,
