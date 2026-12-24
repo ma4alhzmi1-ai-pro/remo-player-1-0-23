@@ -25,14 +25,32 @@ function getMediaLibrary() {
   return require("expo-media-library") as typeof import("expo-media-library");
 }
 
-async function createVideoThumbnail(uri: string, durationSeconds = 0) {
+async function persistVideoThumbnail(tempUri: string, cacheKey: string): Promise<string> {
+  try {
+    const dir = new Directory(Paths.document, "remo-thumbs");
+    if (!dir.exists) dir.create({ intermediates: true, idempotent: true });
+    const safeKey = cacheKey.replace(/[^a-zA-Z0-9_-]/g, "_").slice(-48) || String(Date.now());
+    const dest = new File(dir, `${safeKey}.jpg`);
+    if (dest.exists) return dest.uri;
+    const src = new File(tempUri);
+    if (!src.exists) return tempUri;
+    src.copy(dest);
+    return dest.exists ? dest.uri : tempUri;
+  } catch {
+    return tempUri;
+  }
+}
+
+async function createVideoThumbnail(uri: string, durationSeconds = 0, cacheKey?: string) {
   if (Platform.OS === "web") return undefined;
   const VideoThumbnails = require("expo-video-thumbnails") as typeof import("expo-video-thumbnails");
   const preferredTime = Math.min(Math.max(250, Math.round(durationSeconds * 160)), 3_000);
   for (const time of [preferredTime, 0]) {
     try {
       const result = await VideoThumbnails.getThumbnailAsync(uri, { time, quality: 0.72 });
-      if (result.uri) return result.uri;
+      if (result.uri) {
+        return cacheKey ? await persistVideoThumbnail(result.uri, cacheKey) : result.uri;
+      }
     } catch {
       // Retry from the first frame for short clips and videos without a keyframe at the preferred time.
     }
@@ -59,6 +77,7 @@ type LibraryContextValue = {
   isReady: boolean;
   isRefreshing: boolean;
   refreshDeviceLibrary: (options?: { silent?: boolean; force?: boolean }) => Promise<boolean>;
+  regenerateThumbnail: (itemId: string) => void;
   importFiles: () => Promise<void>;
   importSecureFiles: () => Promise<number>;
   secureItemIds: string[];
@@ -132,6 +151,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
   const refreshGenerationRef = useRef(0);
   const itemsRef = useRef<MediaItem[]>(items);
   const lastSignatureRef = useRef<string>("");
+  const regenInFlightRef = useRef<Set<string>>(new Set());
   itemsRef.current = items;
 
   useEffect(() => {
@@ -308,7 +328,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
             let nextThumb = currentEntry.thumbnailUri;
             if (!nextThumb) {
               nextThumb = currentEntry.mediaType === "video"
-                ? await createVideoThumbnail(nextUri, currentEntry.duration)
+                ? await createVideoThumbnail(nextUri, currentEntry.duration, deviceId)
                 : await resolveAudioThumbnail(rawAsset.id, nextUri);
             }
             if (nextUri === currentEntry.uri && nextThumb === currentEntry.thumbnailUri) return null;
@@ -361,7 +381,9 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
 
     void refreshDeviceLibrary({ silent: itemsRef.current.length > 0 });
     const subscription = AppState.addEventListener("change", (state) => {
-      if (state === "active") triggerLiveSync(true);
+      // Use fast signature check on resume so returning to the app never triggers
+      // a 120-file getAssetInfoAsync storm that delays video playback.
+      if (state === "active") triggerLiveSync(false);
     });
     const mediaSubscription = MediaLibrary?.addListener?.(() => triggerLiveSync(true));
     const interval = setInterval(() => triggerLiveSync(false), 2_500);
@@ -555,12 +577,34 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const regenerateThumbnail = useCallback((itemId: string) => {
+    if (Platform.OS === "web" || !itemId || regenInFlightRef.current.has(itemId)) return;
+    const target = itemsRef.current.find((entry) => entry.id === itemId);
+    if (!target) return;
+    regenInFlightRef.current.add(itemId);
+    void (async () => {
+      try {
+        const nextThumb = target.mediaType === "video"
+          ? await createVideoThumbnail(target.uri, target.duration, target.id)
+          : await resolveAudioThumbnail(target.id.replace(/^device:/, ""), target.uri);
+        if (nextThumb && nextThumb !== target.thumbnailUri) {
+          setItems((current) =>
+            current.map((entry) => (entry.id === itemId ? { ...entry, thumbnailUri: nextThumb } : entry)),
+          );
+        }
+      } finally {
+        setTimeout(() => regenInFlightRef.current.delete(itemId), 4_000);
+      }
+    })();
+  }, []);
+
   const value = useMemo<LibraryContextValue>(() => ({
     items,
     playlists,
     isReady,
     isRefreshing,
     refreshDeviceLibrary,
+    regenerateThumbnail,
     importFiles,
     importSecureFiles,
     secureItemIds,
@@ -579,7 +623,7 @@ export function LibraryProvider({ children }: { children: ReactNode }) {
     updateMediaItem,
     exportPlaylistBackup,
     importPlaylistBackup,
-  }), [items, playlists, isReady, isRefreshing, refreshDeviceLibrary, importFiles, importSecureFiles, secureItemIds, hideSecureFolder, setHideSecureFolder, setSecurePin, verifySecurePin, hasSecurePin, createPlaylist, createPlaylistFromTemplate, addItemToPlaylist, removeItemFromPlaylist, deletePlaylist, deleteMediaItems, updateMediaItem, exportPlaylistBackup, importPlaylistBackup]);
+  }), [items, playlists, isReady, isRefreshing, refreshDeviceLibrary, regenerateThumbnail, importFiles, importSecureFiles, secureItemIds, hideSecureFolder, setHideSecureFolder, setSecurePin, verifySecurePin, hasSecurePin, createPlaylist, createPlaylistFromTemplate, addItemToPlaylist, removeItemFromPlaylist, deletePlaylist, deleteMediaItems, updateMediaItem, exportPlaylistBackup, importPlaylistBackup]);
 
   return <LibraryContext.Provider value={value}>{children}</LibraryContext.Provider>;
 }

@@ -127,6 +127,8 @@ export default function AudioPlayerScreen() {
   const volumeGestureMovedRef = useRef(false);
   const lastVolumeWriteRef = useRef(0);
   const volumeHudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const volumeInitializedRef = useRef(false);
+  const lastObservedVolumeRef = useRef<number | null>(null);
   const [fullLyricsModalVisible, setFullLyricsModalVisible] = useState(false);
   const [resolvedLyricsRaw, setResolvedLyricsRaw] = useState<string>(currentItem?.lyrics ?? "");
   const [lyricsSource, setLyricsSource] = useState<LyricsSourceKind | null>(currentItem?.lyrics?.trim() ? "saved" : null);
@@ -550,10 +552,15 @@ export default function AudioPlayerScreen() {
         systemVolumeRef.current = applied;
         setSystemVolume(applied);
       });
+      lastObservedVolumeRef.current = systemVolumeRef.current;
+      if (volumeHudTimerRef.current) clearTimeout(volumeHudTimerRef.current);
+      volumeHudTimerRef.current = setTimeout(() => setVolumeHudVisible(false), 850);
       volumeGestureActiveRef.current = false;
       volumeGestureMovedRef.current = false;
     },
     onPanResponderTerminate: () => {
+      if (volumeHudTimerRef.current) clearTimeout(volumeHudTimerRef.current);
+      volumeHudTimerRef.current = setTimeout(() => setVolumeHudVisible(false), 600);
       volumeGestureActiveRef.current = false;
       volumeGestureMovedRef.current = false;
     },
@@ -566,14 +573,28 @@ export default function AudioPlayerScreen() {
       if (volumeGestureActiveRef.current) return;
       const value = await getSystemMusicVolume();
       if (cancelled || value === null) return;
+      const prev = lastObservedVolumeRef.current;
+      lastObservedVolumeRef.current = value;
       systemVolumeRef.current = value;
       setSystemVolume(value);
+      setAbsoluteBoostEnabled(value > 1.01);
+      if (volumeInitializedRef.current && prev !== null && Math.abs(value - prev) >= 0.01) {
+        setVolumeHudVisible(true);
+        if (volumeHudTimerRef.current) clearTimeout(volumeHudTimerRef.current);
+        volumeHudTimerRef.current = setTimeout(() => setVolumeHudVisible(false), 1100);
+      } else {
+        volumeInitializedRef.current = true;
+      }
     };
     void sync();
     const interval = setInterval(() => void sync(), 250);
     return () => {
       cancelled = true;
       clearInterval(interval);
+      if (volumeHudTimerRef.current) {
+        clearTimeout(volumeHudTimerRef.current);
+        volumeHudTimerRef.current = null;
+      }
     };
   }, []);
 

@@ -12,6 +12,7 @@ import { StatusBar } from "expo-status-bar";
 import { CastButton, useRemoteMediaClient } from "react-native-google-cast";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Alert, Animated, AppState, BackHandler, Modal, PanResponder, Platform, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions, type ViewStyle } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { isPictureInPictureSupported, VideoView, type AudioTrack, type SubtitleTrack } from "expo-video";
 
 import { colors, formatDuration } from "@/components/remo-ui";
@@ -216,6 +217,37 @@ export default function VideoPlayerScreen() {
     videoSettingsRef.current = videoSettings;
   }, [videoSettings]);
   const [actionHudText, setActionHudText] = useState<string | null>(null);
+  const volumeHudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const brightnessHudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const volumeInitializedRef = useRef(false);
+  const lastObservedVolumeRef = useRef<number | null>(null);
+  const preHdrBrightnessRef = useRef<number | null>(null);
+  const showVolumeHud = useCallback((autoHideMs = 1000) => {
+    setVolumeHud(true);
+    if (volumeHudTimerRef.current) {
+      clearTimeout(volumeHudTimerRef.current);
+      volumeHudTimerRef.current = null;
+    }
+    if (autoHideMs > 0) {
+      volumeHudTimerRef.current = setTimeout(() => {
+        setVolumeHud(false);
+        volumeHudTimerRef.current = null;
+      }, autoHideMs);
+    }
+  }, []);
+  const showBrightnessHud = useCallback((autoHideMs = 1000) => {
+    setBrightnessHud(true);
+    if (brightnessHudTimerRef.current) {
+      clearTimeout(brightnessHudTimerRef.current);
+      brightnessHudTimerRef.current = null;
+    }
+    if (autoHideMs > 0) {
+      brightnessHudTimerRef.current = setTimeout(() => {
+        setBrightnessHud(false);
+        brightnessHudTimerRef.current = null;
+      }, autoHideMs);
+    }
+  }, []);
   const lastTapRef = useRef<{ time: number; x: number } | null>(null);
   const singleTapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const rememberedAspectLoadedRef = useRef(false);
@@ -242,7 +274,12 @@ export default function VideoPlayerScreen() {
   }, [playbackError]);
 
   const { width, height } = useWindowDimensions();
-  const isLandscape = sensorLandscape ?? width > height;
+  const insets = useSafeAreaInsets();
+  const isLandscape = width > height ? true : width < height ? false : Boolean(sensorLandscape);
+  const safeTopInset = Math.max(insets.top, isLandscape ? 12 : 18);
+  const portraitBottomInset = !isLandscape
+    ? Math.max(insets.bottom, Platform.OS === "android" ? 32 : 14)
+    : Math.max(insets.bottom, 6);
   const defaultFrameAspect: FrameAspect = "16:9";
   const frameAspect = selectedFrameAspect ?? defaultFrameAspect;
   const effectiveFit = resolveVideoContentFit(videoFit, isLandscape, displayMode === "cinematic");
@@ -378,24 +415,39 @@ export default function VideoPlayerScreen() {
     };
   }, []);
 
+  const applyAutoOrientationLock = useCallback(() => {
+    if (Platform.OS === "web") return;
+    void ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.ALL)
+      .catch(() => ScreenOrientation.unlockAsync().catch(() => undefined));
+  }, []);
   useEffect(() => {
     if (Platform.OS === "web" || !videoSettingsLoaded) return;
     const lockKey = resolveOrientationLockKey(videoSettings.orientationMode);
     if (lockKey === "LANDSCAPE") {
       setAutoRotateEnabled(false);
-      void ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.LANDSCAPE).catch(() => undefined);
+      void ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.LANDSCAPE)
+        .catch(() => ScreenOrientation.unlockAsync().then(() => ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.LANDSCAPE)).catch(() => undefined));
     } else if (lockKey === "PORTRAIT_UP") {
       setAutoRotateEnabled(false);
-      void ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => undefined);
+      void ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP)
+        .catch(() => ScreenOrientation.unlockAsync().then(() => ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP)).catch(() => undefined));
     } else {
       setAutoRotateEnabled(true);
-      // OrientationLock.ALL maps to Android FULL_SENSOR so physical rotation works
-      // even when the device system Auto-Rotate toggle is turned off.
-      void ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.ALL)
-        .catch(() => ScreenOrientation.unlockAsync().catch(() => undefined));
+      applyAutoOrientationLock();
     }
-  }, [videoSettingsLoaded, videoSettings.orientationMode]);
+  }, [videoSettingsLoaded, videoSettings.orientationMode, applyAutoOrientationLock]);
+  useFocusEffect(
+    useCallback(() => {
+      if (Platform.OS === "web" || !autoRotateEnabled) return;
+      applyAutoOrientationLock();
+    }, [autoRotateEnabled, applyAutoOrientationLock]),
+  );
 
+  useEffect(() => {
+    if (width > 0 && height > 0 && width !== height) {
+      setSensorLandscape(width > height);
+    }
+  }, [width, height]);
   useEffect(() => {
     if (Platform.OS === "web") return;
     // عند تغيير اتجاه الهاتف نُبقي أدوات المشغل ظاهرة حتى يستطيع المستخدم
@@ -827,9 +879,21 @@ export default function VideoPlayerScreen() {
       player.staysActiveInBackground = backgroundPlaybackEnabled;
       player.showNowPlayingNotification = backgroundPlaybackEnabled;
       if (nextAppState === "active") {
+        volumeGestureActiveRef.current = false;
+        brightnessGestureActiveRef.current = false;
+        lockedGestureModeRef.current = null;
+        if (autoRotateEnabled && Platform.OS !== "web") {
+          applyAutoOrientationLock();
+        }
         setControlsVisible(true);
         setControlsActivity((activity) => activity + 1);
         setVideoTitleVisible(true);
+      } else {
+        volumeGestureActiveRef.current = false;
+        brightnessGestureActiveRef.current = false;
+        lockedGestureModeRef.current = null;
+        setVolumeHud(false);
+        setBrightnessHud(false);
       }
       if (shouldPauseVideoForBackground(nextAppState, pipActiveOrRequestedRef.current, backgroundPlaybackEnabled)) {
         try {
@@ -960,28 +1024,34 @@ export default function VideoPlayerScreen() {
     void saveSubtitleAppearance(subtitleAppearance).catch(() => undefined);
   }, [subtitleAppearance]);
   useEffect(() => {
-    if (!volumeHud) return;
-    const timeout = setTimeout(() => setVolumeHud(false), 900);
-    return () => clearTimeout(timeout);
-  }, [volumeHud]);
-
-  useEffect(() => {
     if (Platform.OS !== "android") return;
     let cancelled = false;
     const sync = async () => {
       if (volumeGestureActiveRef.current) return;
       const value = await getSystemMusicVolume();
       if (cancelled || value === null) return;
+      const prev = lastObservedVolumeRef.current;
+      lastObservedVolumeRef.current = value;
       volumeRef.current = value;
       setVolume(value);
+      try { (player as any).setVolumeBoost?.(Math.max(0, value - 1.0)); } catch (_) {}
+      if (volumeInitializedRef.current && prev !== null && Math.abs(value - prev) >= 0.01) {
+        showVolumeHud(1100);
+      } else {
+        volumeInitializedRef.current = true;
+      }
     };
     void sync();
     const interval = setInterval(() => void sync(), 250);
     return () => {
       cancelled = true;
       clearInterval(interval);
+      if (volumeHudTimerRef.current) {
+        clearTimeout(volumeHudTimerRef.current);
+        volumeHudTimerRef.current = null;
+      }
     };
-  }, []);
+  }, [player, showVolumeHud]);
 
   useEffect(() => {
     if (Platform.OS !== "android") return;
@@ -1021,10 +1091,13 @@ export default function VideoPlayerScreen() {
   }, [player, videoSleepMinutes]);
 
   useEffect(() => {
-    if (!brightnessHud) return;
-    const timeout = setTimeout(() => setBrightnessHud(false), 900);
-    return () => clearTimeout(timeout);
-  }, [brightnessHud]);
+    return () => {
+      if (brightnessHudTimerRef.current) {
+        clearTimeout(brightnessHudTimerRef.current);
+        brightnessHudTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!speedHud) return;
@@ -1201,12 +1274,13 @@ export default function VideoPlayerScreen() {
       next = 1.0;
     }
     volumeRef.current = next;
+    lastObservedVolumeRef.current = next;
     setVolume(next);
-    setVolumeHud(true);
+    showVolumeHud(1200);
     try { (player as any).setVolumeBoost?.(Math.max(0, next - 1.0)); } catch (_) {}
     void setSystemMusicVolume(next, true);
     setActionHudText(next > 1.0 ? `⚡ تعزيز الصوت (Booster): ${Math.round(next * 100)}%` : "الصوت: 100% قياسي");
-  }, [player, volume]);
+  }, [player, showVolumeHud, volume]);
 
   const panResponder = useMemo(() => PanResponder.create({
     onStartShouldSetPanResponder: () => !controlsLocked,
@@ -1219,7 +1293,7 @@ export default function VideoPlayerScreen() {
       brightnessGestureActiveRef.current = true;
       gestureMovedRef.current = false;
       lockedGestureModeRef.current = null;
-      touchStartX.current = event.nativeEvent.locationX;
+      touchStartX.current = Number.isFinite(event.nativeEvent.pageX) ? event.nativeEvent.pageX : event.nativeEvent.locationX;
       seekGestureStartRef.current = playbackTime;
       lastSeekGestureUpdateRef.current = 0;
       brightnessStartRef.current = localBrightnessRef.current;
@@ -1259,7 +1333,7 @@ export default function VideoPlayerScreen() {
         if (nextBrightness !== null) {
           localBrightnessRef.current = nextBrightness;
           setLocalBrightness(nextBrightness);
-          setBrightnessHud(true);
+          showBrightnessHud(0);
           const now = Date.now();
           if (now - lastBrightnessUpdateRef.current >= 65) {
             lastBrightnessUpdateRef.current = now;
@@ -1276,11 +1350,12 @@ export default function VideoPlayerScreen() {
         const nextVolume = resolveLocalVolume(volumeStartRef.current, gesture.dy, mediaSurfaceHeight, 2.0);
         if (nextVolume !== null) {
           volumeRef.current = nextVolume;
+          lastObservedVolumeRef.current = nextVolume;
           setVolume(nextVolume);
-          setVolumeHud(true);
+          showVolumeHud(0);
           try { (player as any).setVolumeBoost?.(Math.max(0, nextVolume - 1.0)); } catch (_) {}
           const now = Date.now();
-          if (now - lastVolumeUpdateRef.current >= 65) {
+          if (now - lastVolumeUpdateRef.current >= 55) {
             lastVolumeUpdateRef.current = now;
             const request = ++volumeWriteSerialRef.current;
             void setSystemMusicVolume(nextVolume, true).then((systemVolume) => {
@@ -1290,8 +1365,11 @@ export default function VideoPlayerScreen() {
                 return;
               }
               player.volume = 1;
-              volumeRef.current = systemVolume;
-              setVolume(systemVolume);
+              if (!volumeGestureActiveRef.current) {
+                volumeRef.current = systemVolume;
+                lastObservedVolumeRef.current = systemVolume;
+                setVolume(systemVolume);
+              }
               logPlayerDiagnostic({ event: "system-volume-write", details: { requested: nextVolume.toFixed(3), applied: systemVolume.toFixed(3), verified: true } });
             });
           }
@@ -1347,8 +1425,8 @@ export default function VideoPlayerScreen() {
       volumeGestureActiveRef.current = false;
       brightnessGestureActiveRef.current = false;
       lockedGestureModeRef.current = null;
-      if (activeMode === "volume") setVolumeHud(true);
-      if (activeMode === "brightness") setBrightnessHud(true);
+      if (activeMode === "volume") showVolumeHud(850);
+      if (activeMode === "brightness") showBrightnessHud(850);
       if (!activeMode && !wasTemporarySpeed) {
         if (videoSettings.doubleTapSeekEnabled) {
           const now = Date.now();
@@ -1381,12 +1459,15 @@ export default function VideoPlayerScreen() {
       }
     },
     onPanResponderTerminate: () => {
+      const wasMode = lockedGestureModeRef.current;
       volumeGestureActiveRef.current = false;
       brightnessGestureActiveRef.current = false;
       lockedGestureModeRef.current = null;
+      if (wasMode === "volume") showVolumeHud(550);
+      if (wasMode === "brightness") showBrightnessHud(550);
       restoreTemporarySpeed();
     },
-  }), [controlsLocked, mediaSurfaceHeight, playbackDuration, playbackTime, player, restoreTemporarySpeed, safeSeekBy, scheduleTemporarySpeed, showSeekHud, toggleControls, videoSettings.doubleTapSeekEnabled, videoSettings.progressDragDirection, videoSettings.seekInterval, width]);
+  }), [controlsLocked, mediaSurfaceHeight, playbackDuration, playbackTime, player, restoreTemporarySpeed, safeSeekBy, scheduleTemporarySpeed, showBrightnessHud, showSeekHud, showVolumeHud, toggleControls, videoSettings.doubleTapSeekEnabled, videoSettings.progressDragDirection, videoSettings.seekInterval, width]);
   const progressResponder = useMemo(
     () =>
       PanResponder.create({
@@ -1472,6 +1553,11 @@ export default function VideoPlayerScreen() {
     cancelActiveExtraction();
     restoreTemporarySpeed();
     setControlsVisible(false);
+    volumeGestureActiveRef.current = false;
+    brightnessGestureActiveRef.current = false;
+    lockedGestureModeRef.current = null;
+    if (volumeHudTimerRef.current) { clearTimeout(volumeHudTimerRef.current); volumeHudTimerRef.current = null; }
+    if (brightnessHudTimerRef.current) { clearTimeout(brightnessHudTimerRef.current); brightnessHudTimerRef.current = null; }
     setVolumeHud(false);
     setBrightnessHud(false);
     if (currentItem?.id && playbackTime >= 4) {
@@ -1547,13 +1633,26 @@ export default function VideoPlayerScreen() {
     if (Platform.OS === "web") return;
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
     setAutoRotateEnabled(false);
-    const nextKey = nextManualOrientationLock(isLandscape);
-    const target =
+    const currentlyLandscape = width > height;
+    const nextKey = nextManualOrientationLock(currentlyLandscape);
+    const primaryTarget =
       nextKey === "LANDSCAPE"
         ? ScreenOrientation.OrientationLock.LANDSCAPE
         : ScreenOrientation.OrientationLock.PORTRAIT_UP;
-    setSensorLandscape(nextKey === "LANDSCAPE");
-    void ScreenOrientation.lockAsync(target).catch(() => undefined);
+    const fallbackTarget =
+      nextKey === "LANDSCAPE"
+        ? ScreenOrientation.OrientationLock.LANDSCAPE_LEFT
+        : ScreenOrientation.OrientationLock.PORTRAIT;
+    void ScreenOrientation.lockAsync(primaryTarget)
+      .then(() => {
+        setSensorLandscape(nextKey === "LANDSCAPE");
+      })
+      .catch(() =>
+        ScreenOrientation.unlockAsync()
+          .then(() => ScreenOrientation.lockAsync(fallbackTarget))
+          .then(() => setSensorLandscape(nextKey === "LANDSCAPE"))
+          .catch(() => undefined),
+      );
     setActionHudText(nextKey === "LANDSCAPE" ? "تم التدوير للوضع الأفقي" : "تم التدوير للوضع العمودي");
   };
   const rotateVideo = flipOrientationManually;
@@ -1639,41 +1738,63 @@ export default function VideoPlayerScreen() {
     setActionHudText(`نسبة العرض: ${next.label}`);
   };
   const chooseMode = (mode: DisplayMode) => {
+    const nextMode: DisplayMode = mode === displayMode && mode !== "auto" ? "auto" : mode;
     const supportedTracks = [...player.availableVideoTracks]
       .filter((track) => track.isSupported)
       .sort((a, b) => (b.size.width * b.size.height) - (a.size.width * a.size.height) || (b.bitrate ?? 0) - (a.bitrate ?? 0));
     const bestTrack = supportedTracks[0];
-    if (mode === "quality") {
-      if (bestTrack) {
-        try {
-          if ("videoTrack" in player) (player as any).videoTrack = bestTrack;
-        } catch {
-          // ignore
-        }
-        applyAspectChange("contain", "source");
-        setDisplayMode(mode);
-        Alert.alert("تم تفعيل HD", `سيستخدم المشغل أعلى مسار مدعوم فعلياً: ${bestTrack.size.width}×${bestTrack.size.height}${bestTrack.bitrate ? `، ${Math.round(bestTrack.bitrate / 1000)} kbps` : ""}.`);
-      } else {
-        Alert.alert("الجودة غير متاحة", "لم يعلن الملف أو الجهاز عن مسار فيديو مدعوم يمكن اختياره.");
-      }
-      return;
+
+    if (displayMode === "hdr" && nextMode !== "hdr" && preHdrBrightnessRef.current !== null) {
+      const restore = preHdrBrightnessRef.current;
+      preHdrBrightnessRef.current = null;
+      localBrightnessRef.current = restore;
+      setLocalBrightness(restore);
+      void applySystemOrScreenBrightness(restore, systemBrightnessPermittedRef.current);
     }
-    if (mode === "cinematic") {
-      applyAspectChange("cover", "21:9");
-      setDisplayMode(mode);
-      return;
-    }
-    if (mode === "hdr") {
-      if (!bestTrack) {
-        Alert.alert("HDR غير متاح", "لم يتم العثور على مسار فيديو مدعوم لهذا الملف.");
-        return;
+
+    if (nextMode === "quality") {
+      if (bestTrack && "videoTrack" in player) {
+        try { (player as any).videoTrack = bestTrack; } catch {}
       }
-      Alert.alert("HDR جاهز", "تم تفعيل مسار HDR الآمن. سيعرض Android HDR الحقيقي تلقائياً فقط إذا كان الملف HDR والشاشة والـ decoder يدعمونه.");
+      setHdEnhanceActive(true);
       applyAspectChange("contain", "source");
-    } else if (mode === "auto") {
-      applyAspectChange("auto", null);
+      setDisplayMode("quality");
+      setActionHudText(
+        bestTrack
+          ? `وضع الجودة العالية: ${bestTrack.size.width}×${bestTrack.size.height}${bestTrack.bitrate ? ` · ${Math.round(bestTrack.bitrate / 1000)}kbps` : ""}`
+          : "وضع الجودة والوضوح HD+ مفعل"
+      );
+      return;
     }
-    setDisplayMode(mode);
+
+    if (nextMode === "cinematic") {
+      applyAspectChange("cover", "21:9");
+      setDisplayMode("cinematic");
+      setActionHudText("الوضع السينمائي 21:9 مفعل");
+      return;
+    }
+
+    if (nextMode === "hdr") {
+      if (bestTrack && "videoTrack" in player) {
+        try { (player as any).videoTrack = bestTrack; } catch {}
+      }
+      if (preHdrBrightnessRef.current === null) {
+        preHdrBrightnessRef.current = localBrightnessRef.current;
+      }
+      const hdrBrightness = Math.max(localBrightnessRef.current, 0.96);
+      localBrightnessRef.current = hdrBrightness;
+      setLocalBrightness(hdrBrightness);
+      void applySystemOrScreenBrightness(hdrBrightness, systemBrightnessPermittedRef.current);
+      applyAspectChange("contain", "source");
+      setDisplayMode("hdr");
+      setActionHudText(bestTrack ? "وضع HDR مفعل (سطوع وتباين ديناميكي)" : "وضع HDR الذكي مفعل (سطوع وتباين)");
+      return;
+    }
+
+    setHdEnhanceActive(false);
+    applyAspectChange("auto", null);
+    setDisplayMode("auto");
+    setActionHudText("وضع العرض: تلقائي قياسي");
   };
   const togglePlay = async () => {
     if (player.playing) {
@@ -1855,7 +1976,7 @@ export default function VideoPlayerScreen() {
         {videoTitleVisible ? (
           <Pressable
             onPress={() => { setVideoTitleVisible((visible) => !visible); toggleControls(); }}
-            style={styles.videoTitleBar}
+            style={[styles.videoTitleBar, { top: Math.max(12, safeTopInset - 2) }]}
             accessibilityRole="button"
             accessibilityLabel="إظهار أو إخفاء اسم الفيديو"
           >
@@ -1874,13 +1995,14 @@ export default function VideoPlayerScreen() {
           />
         )}
         <View collapsable={false} {...panResponder.panHandlers} style={styles.gestureSurface} />
-        <Pressable onPress={exitVideo} style={styles.persistentBack} accessibilityLabel="العودة إلى مجلد الفيديو"><MaterialIcons name="arrow-forward" size={25} color={colors.text} /></Pressable>
-        <Pressable onPress={() => setSubtitlePanelOpen(true)} style={[styles.captionButton, subtitlePanelOpen && styles.captionButtonActive]} accessibilityLabel="فتح إعدادات الترجمة"><MaterialIcons name="closed-caption" size={23} color={subtitlePanelOpen ? colors.background : colors.text} /><Text style={[styles.captionButtonText, subtitlePanelOpen && styles.captionButtonTextActive]}>CC</Text></Pressable>
+        <Pressable onPress={exitVideo} style={[styles.persistentBack, { top: safeTopInset }]} accessibilityLabel="العودة إلى مجلد الفيديو"><MaterialIcons name="arrow-forward" size={25} color={colors.text} /></Pressable>
+        <Pressable onPress={() => setSubtitlePanelOpen(true)} style={[styles.captionButton, { top: safeTopInset }, subtitlePanelOpen && styles.captionButtonActive]} accessibilityLabel="فتح إعدادات الترجمة"><MaterialIcons name="closed-caption" size={23} color={subtitlePanelOpen ? colors.background : colors.text} /><Text style={[styles.captionButtonText, subtitlePanelOpen && styles.captionButtonTextActive]}>CC</Text></Pressable>
         <Pressable
           onPress={flipOrientationManually}
           onLongPress={toggleAutoRotateSensor}
           style={({ pressed }) => [
             styles.persistentRotate,
+            { top: safeTopInset },
             autoRotateEnabled && styles.persistentRotateAuto,
             pressed && styles.dimmed,
           ]}
@@ -1908,6 +2030,20 @@ export default function VideoPlayerScreen() {
             </Text>
           </View>
         ) : null}
+        {displayMode === "hdr" ? (
+          <>
+            <View pointerEvents="none" style={styles.hdrHighlightOverlay} />
+            <View pointerEvents="none" style={styles.modeBadge}><MaterialIcons name="hdr-on" size={14} color="#06101A" /><Text style={styles.modeBadgeText}>HDR</Text></View>
+          </>
+        ) : null}
+        {displayMode === "cinematic" ? (
+          <>
+            <View pointerEvents="none" style={styles.cinematicGradeOverlay} />
+            <View pointerEvents="none" style={[styles.cinemaLetterboxBar, { top: 0, height: isLandscape ? 16 : "14%" }]} />
+            <View pointerEvents="none" style={[styles.cinemaLetterboxBar, { bottom: 0, height: isLandscape ? 16 : "14%" }]} />
+          </>
+        ) : null}
+        {displayMode === "quality" ? <View pointerEvents="none" style={styles.qualityClarityOverlay} /> : null}
         {nightMode ? <View pointerEvents="none" style={styles.nightOverlay} /> : null}
         {subtitleEnabled && activeCue ? <View pointerEvents="none" style={[styles.subtitleOverlay, { backgroundColor: subtitleAppearance.backgroundColor }]}><Text style={[styles.subtitleText, { color: subtitleAppearance.color, fontSize: subtitleAppearance.fontSize, lineHeight: Math.round(subtitleAppearance.fontSize * 1.4) }]}>{activeCue.text}</Text></View> : null}
         {volumeHud ? (
@@ -1933,7 +2069,7 @@ export default function VideoPlayerScreen() {
         </View>
         <MaterialIcons name="brightness-high" size={28} color={colors.text} />
       </View>
-      <View style={styles.gestureReadout}>
+      <View pointerEvents="box-none" style={styles.gestureReadout}>
         <Text style={styles.gestureReadoutText}>
           {systemBrightnessLinked ? "سطوع النظام" : "سطوع الشاشة"}: {Math.round(localBrightness * 100)}%
         </Text>
@@ -2398,8 +2534,8 @@ export default function VideoPlayerScreen() {
                   <Pressable onPress={() => setSpeedModalOpen(true)} onLongPress={cycleSpeed} style={[styles.quickIcon, { display: showTool("speed") ? "flex" : "none" }, { backgroundColor: videoSettings.toolbarButtonColor, borderColor: videoSettings.toolbarBorderColor }, speed !== 1 && styles.quickIconActive]} accessibilityLabel="سرعة التشغيل">
                     <Text style={[styles.quickSpeed, speed !== 1 && { color: colors.background }]}>{speed}×</Text>
                   </Pressable>
-                  <Pressable onPress={toggleAutoRotateSensor} onLongPress={flipOrientationManually} style={[styles.quickIcon, { display: showTool("rotate") ? "flex" : "none" }, { backgroundColor: videoSettings.toolbarButtonColor, borderColor: videoSettings.toolbarBorderColor }, autoRotateEnabled && styles.quickIconActive]} accessibilityLabel={autoRotateEnabled ? "حساس التدوير التلقائي مفعل" : "تثبيت الاتجاه"}>
-                    <MaterialIcons name={autoRotateEnabled ? "screen-rotation" : "screen-lock-rotation"} size={20} color={autoRotateEnabled ? colors.background : colors.text} />
+                  <Pressable onPress={flipOrientationManually} onLongPress={toggleAutoRotateSensor} style={[styles.quickIcon, { display: showTool("rotate") ? "flex" : "none" }, { backgroundColor: videoSettings.toolbarButtonColor, borderColor: videoSettings.toolbarBorderColor }, !autoRotateEnabled && styles.quickIconActive]} accessibilityLabel={isLandscape ? "تدوير للوضع العمودي (اضغط مطولاً للتلقائي)" : "تدوير للوضع الأفقي (اضغط مطولاً للتلقائي)"}>
+                    <MaterialIcons name={autoRotateEnabled ? "screen-rotation" : isLandscape ? "stay-current-portrait" : "stay-current-landscape"} size={20} color={!autoRotateEnabled ? colors.background : colors.cyan} />
                   </Pressable>
                   <Pressable onPress={() => setControlsLocked((locked) => !locked)} style={[styles.quickIcon, { display: showTool("lock") ? "flex" : "none" }, { backgroundColor: videoSettings.toolbarButtonColor, borderColor: videoSettings.toolbarBorderColor }, controlsLocked && styles.quickIconActive]}>
                     <MaterialIcons name={controlsLocked ? "lock" : "lock-open"} size={20} color={controlsLocked ? colors.background : colors.text} />
@@ -2446,7 +2582,7 @@ export default function VideoPlayerScreen() {
                   style={[
                     styles.centerOverlayStack,
                     toolbarAtTop && progressAtTop ? { top: 196 } : toolbarAtTop ? { top: 130 } : progressAtTop ? { top: 136 } : null,
-                    hasBottomStack && { bottom: memoryCapsules.length > 0 ? 150 : 112 },
+                    hasBottomStack && { bottom: portraitBottomInset + (memoryCapsules.length > 0 ? 152 : 116) },
                   ]}
                   pointerEvents="box-none"
                 >
@@ -2478,7 +2614,7 @@ export default function VideoPlayerScreen() {
                   {videoSettings.progressPosition === "center" ? progressDockView : null}
                 </View>
                 {hasBottomStack ? (
-                  <View style={styles.bottomOverlayStack} pointerEvents="box-none">
+                  <View style={[styles.bottomOverlayStack, { bottom: portraitBottomInset + 8 }]} pointerEvents="box-none">
                     {videoSettings.toolbarPosition === "bottom" ? controlDockView : null}
                     {videoSettings.progressPosition === "bottom" ? progressDockView : null}
                   </View>
@@ -2664,6 +2800,12 @@ const styles = StyleSheet.create({
   mirrored: { transform: [{ scaleX: -1 }] },
   video: { width: "100%", height: "100%" },
   nightOverlay: { position: "absolute", inset: 0, backgroundColor: "rgba(0,0,0,0.44)" },
+  hdrHighlightOverlay: { position: "absolute", inset: 0, backgroundColor: "rgba(255, 245, 224, 0.08)", borderWidth: 0 },
+  cinematicGradeOverlay: { position: "absolute", inset: 0, backgroundColor: "rgba(255, 166, 77, 0.07)" },
+  cinemaLetterboxBar: { position: "absolute", left: 0, right: 0, backgroundColor: "rgba(0,0,0,0.92)", zIndex: 2 },
+  qualityClarityOverlay: { position: "absolute", inset: 0, backgroundColor: "rgba(46, 197, 255, 0.035)" },
+  modeBadge: { position: "absolute", top: 72, right: 16, zIndex: 5, elevation: 5, paddingHorizontal: 8, paddingVertical: 3, borderRadius: 8, backgroundColor: "rgba(245, 158, 11, 0.94)", flexDirection: "row", alignItems: "center", gap: 3 },
+  modeBadgeText: { color: "#06101A", fontSize: 10, fontWeight: "900", letterSpacing: 0.4 },
   localBrightnessOverlay: { ...StyleSheet.absoluteFillObject, backgroundColor: "#000000" },
   subtitleOverlay: { position: "absolute", left: 22, right: 22, bottom: 20, paddingHorizontal: 12, paddingVertical: 8, borderRadius: 10, backgroundColor: "rgba(0,0,0,0.78)", alignItems: "center" },
   subtitleText: { color: "#FFFFFF", fontSize: 15, lineHeight: 22, fontWeight: "800", textAlign: "center" },

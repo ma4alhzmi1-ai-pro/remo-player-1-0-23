@@ -30,7 +30,7 @@ const views: { id: VideoView; label: string; icon: keyof typeof MaterialIcons.gl
 export default function VideoScreen() {
   const router = useRouter();
   const { folderPath } = useLocalSearchParams<{ folderPath?: string }>();
-  const { items, playlists, importFiles, isRefreshing, refreshDeviceLibrary, addItemToPlaylist, createPlaylist, deleteMediaItems, secureItemIds, hideSecureFolder } = useLibrary();
+  const { items, playlists, importFiles, isRefreshing, refreshDeviceLibrary, regenerateThumbnail, addItemToPlaylist, createPlaylist, deleteMediaItems, secureItemIds, hideSecureFolder } = useLibrary();
   const { playItem, currentItem, isPlaying } = usePlayer();
   const openRequestRef = useRef(0);
   const [view, setView] = useState<VideoView>("grid");
@@ -126,7 +126,7 @@ export default function VideoScreen() {
         if (view === "grid") {
           const isCurrent = Boolean(currentItem && (currentItem.id === (item as MediaItem).id || currentItem.uri === (item as MediaItem).uri));
           const mediaItem = item as MediaItem;
-          return <VideoCard item={mediaItem} isCurrent={isCurrent} isPlaying={isPlaying} selected={selectedIds.has(mediaItem.id)} selectionMode={selectedIds.size > 0} onPress={() => selectedIds.size ? toggleSelection(mediaItem.id) : void openVideo(mediaItem)} onLongPress={() => beginSelection(mediaItem.id)} onAddToPlaylist={() => setPlaylistTarget(mediaItem)} />;
+          return <VideoCard onThumbnailError={regenerateThumbnail} item={mediaItem} isCurrent={isCurrent} isPlaying={isPlaying} selected={selectedIds.has(mediaItem.id)} selectionMode={selectedIds.size > 0} onPress={() => selectedIds.size ? toggleSelection(mediaItem.id) : void openVideo(mediaItem)} onLongPress={() => beginSelection(mediaItem.id)} onAddToPlaylist={() => setPlaylistTarget(mediaItem)} />;
         }
         if (view === "list") {
           const mediaItem = item as MediaItem;
@@ -185,11 +185,24 @@ function DetailHeader({ title, subtitle, onBack }: { title: string; subtitle: st
   return <View style={styles.detailHeader}><Pressable onPress={onBack} style={styles.headerButton}><MaterialIcons name="arrow-forward" size={24} color={colors.text} /></Pressable><View style={styles.detailCopy}><Text numberOfLines={1} style={styles.detailTitle}>{title}</Text><Text style={styles.detailSubtitle}>{subtitle}</Text></View></View>;
 }
 
-function VideoCard({ item, isCurrent = false, isPlaying = false, selected = false, selectionMode = false, onPress, onLongPress, onAddToPlaylist }: { item: MediaItem; isCurrent?: boolean; isPlaying?: boolean; selected?: boolean; selectionMode?: boolean; onPress: () => void; onLongPress: () => void; onAddToPlaylist: () => void }) {
+function VideoCard({ item, isCurrent = false, isPlaying = false, selected = false, selectionMode = false, onPress, onLongPress, onAddToPlaylist, onThumbnailError }: { item: MediaItem; isCurrent?: boolean; isPlaying?: boolean; selected?: boolean; selectionMode?: boolean; onPress: () => void; onLongPress: () => void; onAddToPlaylist: () => void; onThumbnailError?: (id: string) => void }) {
+  const [thumbFailed, setThumbFailed] = useState(false);
+  useEffect(() => { setThumbFailed(false); }, [item.thumbnailUri]);
   return (
     <Pressable onPress={onPress} onLongPress={onLongPress} style={({ pressed }) => [styles.videoCard, isCurrent && styles.videoCardActive, selected && styles.videoCardSelected, pressed && styles.pressed]}>
       <View style={[styles.videoPreview, isCurrent && styles.videoPreviewActive]}>
-        {item.thumbnailUri ? <Image source={{ uri: item.thumbnailUri }} style={styles.thumbnail} /> : <Artwork item={item} size={60} />}
+        {item.thumbnailUri && !thumbFailed ? (
+          <Image
+            source={{ uri: item.thumbnailUri }}
+            style={styles.thumbnail}
+            onError={() => {
+              setThumbFailed(true);
+              onThumbnailError?.(item.id);
+            }}
+          />
+        ) : (
+          <Artwork item={item} size={60} onThumbnailError={onThumbnailError} />
+        )}
         <View style={styles.playShade}>
           <MaterialIcons name={isCurrent && isPlaying ? "pause-circle-filled" : "play-circle-filled"} size={37} color="rgba(255,255,255,0.92)" />
         </View>

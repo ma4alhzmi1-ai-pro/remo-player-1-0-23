@@ -1,4 +1,5 @@
 import MaterialIcons from "@expo/vector-icons/MaterialIcons";
+import { useEffect, useState } from "react";
 import { Image, Pressable, StyleSheet, Text, View } from "react-native";
 import type { MediaItem } from "@/types/media";
 
@@ -28,13 +29,20 @@ export function Artwork({
   item,
   size = 52,
   isCurrent = false,
+  onThumbnailError,
 }: {
   item: MediaItem;
   size?: number;
   isCurrent?: boolean;
+  onThumbnailError?: (itemId: string) => void;
 }) {
   const isVideo = item.mediaType === "video";
   const initial = item.title.trim().charAt(0).toLocaleUpperCase("ar") || "♫";
+  const [thumbFailed, setThumbFailed] = useState(false);
+
+  useEffect(() => {
+    setThumbFailed(false);
+  }, [item.thumbnailUri]);
 
   return (
     <View
@@ -45,8 +53,15 @@ export function Artwork({
         isCurrent && styles.artworkActive,
       ]}
     >
-      {item.thumbnailUri ? (
-        <Image source={{ uri: item.thumbnailUri }} style={StyleSheet.absoluteFillObject} />
+      {item.thumbnailUri && !thumbFailed ? (
+        <Image
+          source={{ uri: item.thumbnailUri }}
+          style={StyleSheet.absoluteFillObject}
+          onError={() => {
+            setThumbFailed(true);
+            onThumbnailError?.(item.id);
+          }}
+        />
       ) : (
         <View style={[styles.audioFallback, { borderRadius: Math.max(12, size * 0.23) }]}>
           <Text style={[styles.audioInitial, { fontSize: Math.max(16, size * 0.34) }]}>

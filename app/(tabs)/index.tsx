@@ -14,7 +14,7 @@ import { usePlayer } from "@/lib/player-context";
 
 export default function HomeScreen() {
   const router = useRouter();
-  const { items, playlists, secureItemIds, isReady, importFiles, isRefreshing, refreshDeviceLibrary } = useLibrary();
+  const { items, playlists, secureItemIds, isReady, importFiles, isRefreshing, refreshDeviceLibrary, regenerateThumbnail } = useLibrary();
   const { currentItem, playItem, isPlaying } = usePlayer();
   const [streamModalOpen, setStreamModalOpen] = useState(false);
   const [cleanerModalOpen, setCleanerModalOpen] = useState(false);
@@ -89,7 +89,7 @@ export default function HomeScreen() {
             </View>
           </View>
           {currentItem ? (
-            <Artwork item={currentItem} size={84} isCurrent={isPlaying} />
+            <Artwork item={currentItem} size={84} isCurrent={isPlaying} onThumbnailError={regenerateThumbnail} />
           ) : (
             <Image source={require("@/assets/images/icon.png")} style={styles.appIcon} />
           )}
@@ -203,7 +203,12 @@ export default function HomeScreen() {
                       >
                         <View style={styles.videoThumbBox}>
                           {video.thumbnailUri ? (
-                            <Image source={{ uri: video.thumbnailUri }} style={styles.videoThumb} resizeMode="cover" />
+                            <Image
+                              source={{ uri: video.thumbnailUri }}
+                              style={styles.videoThumb}
+                              resizeMode="cover"
+                              onError={() => regenerateThumbnail(video.id)}
+                            />
                           ) : (
                             <MaterialIcons name="movie" size={30} color={colors.cyan} />
                           )}
