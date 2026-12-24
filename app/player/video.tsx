@@ -5,6 +5,7 @@ import * as FileSystem from "expo-file-system/legacy";
 import * as MediaLibrary from "expo-media-library";
 import * as Haptics from "expo-haptics";
 import * as ScreenOrientation from "expo-screen-orientation";
+import { getOrientationStatusLabel, nextManualOrientationLock, resolveOrientationLockKey } from "@/lib/video-orientation";
 import * as Sharing from "expo-sharing";
 import * as VideoThumbnails from "expo-video-thumbnails";
 import { StatusBar } from "expo-status-bar";
@@ -172,6 +173,15 @@ export default function VideoPlayerScreen() {
   const [controlsActivity, setControlsActivity] = useState(0);
   const [controlsLocked, setControlsLocked] = useState(false);
   const [autoRotateEnabled, setAutoRotateEnabled] = useState(true);
+  const [sensorLandscape, setSensorLandscape] = useState<boolean | null>(null);
+  const [isBuffering, setIsBuffering] = useState(false);
+  const [showRemainingTime, setShowRemainingTime] = useState(false);
+  const wantsAutoPlayRef = useRef(true);
+  const userPausedRef = useRef(false);
+  const isExtractingRef = useRef(false);
+  const videoBackgroundUriRef = useRef<string | null>(null);
+  const triggerFfmpegExtractionRef = useRef<(targetUri: string, filename?: string) => Promise<void>>(async () => undefined);
+  const cancelActiveExtractionRef = useRef<() => void>(() => undefined);
   const [hdEnhanceActive, setHdEnhanceActive] = useState(false);
   const [detectedQualityLabel, setDetectedQualityLabel] = useState<string | null>(null);
   const upscaledAttemptedRef = useRef<Set<string>>(new Set());
@@ -231,7 +241,7 @@ export default function VideoPlayerScreen() {
   }, [playbackError]);
 
   const { width, height } = useWindowDimensions();
-  const isLandscape = width > height;
+  const isLandscape = sensorLandscape ?? width > height;
   const defaultFrameAspect: FrameAspect = "16:9";
   const frameAspect = selectedFrameAspect ?? defaultFrameAspect;
   const effectiveFit = resolveVideoContentFit(videoFit, isLandscape, displayMode === "cinematic");
@@ -317,16 +327,46 @@ export default function VideoPlayerScreen() {
   }, []);
 
   useEffect(() => {
+    if (Platform.OS === "web") return;
+    const applyOrientationFromInfo = (orientation: ScreenOrientation.Orientation) => {
+      if (
+        orientation === ScreenOrientation.Orientation.LANDSCAPE_LEFT ||
+        orientation === ScreenOrientation.Orientation.LANDSCAPE_RIGHT
+      ) {
+        setSensorLandscape(true);
+      } else if (
+        orientation === ScreenOrientation.Orientation.PORTRAIT_UP ||
+        orientation === ScreenOrientation.Orientation.PORTRAIT_DOWN
+      ) {
+        setSensorLandscape(false);
+      }
+    };
+    void ScreenOrientation.getOrientationAsync()
+      .then(applyOrientationFromInfo)
+      .catch(() => undefined);
+    const sub = ScreenOrientation.addOrientationChangeListener((event) => {
+      applyOrientationFromInfo(event.orientationInfo.orientation);
+    });
+    return () => {
+      ScreenOrientation.removeOrientationChangeListener(sub);
+    };
+  }, []);
+
+  useEffect(() => {
     if (Platform.OS === "web" || !videoSettingsLoaded) return;
-    if (videoSettings.orientationMode === "landscape") {
+    const lockKey = resolveOrientationLockKey(videoSettings.orientationMode);
+    if (lockKey === "LANDSCAPE") {
       setAutoRotateEnabled(false);
       void ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.LANDSCAPE).catch(() => undefined);
-    } else if (videoSettings.orientationMode === "portrait") {
+    } else if (lockKey === "PORTRAIT_UP") {
       setAutoRotateEnabled(false);
       void ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => undefined);
     } else {
       setAutoRotateEnabled(true);
-      void ScreenOrientation.unlockAsync().catch(() => undefined);
+      // OrientationLock.ALL maps to Android FULL_SENSOR so physical rotation works
+      // even when the device system Auto-Rotate toggle is turned off.
+      void ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.ALL)
+        .catch(() => ScreenOrientation.unlockAsync().catch(() => undefined));
     }
   }, [videoSettingsLoaded, videoSettings.orientationMode]);
 
@@ -565,8 +605,26 @@ export default function VideoPlayerScreen() {
   );
 
   useEffect(() => {
+    isExtractingRef.current = isExtracting;
+  }, [isExtracting]);
+  useEffect(() => {
+    videoBackgroundUriRef.current = videoBackgroundUri;
+  }, [videoBackgroundUri]);
+  useEffect(() => {
+    triggerFfmpegExtractionRef.current = triggerFfmpegExtraction;
+  }, [triggerFfmpegExtraction]);
+  useEffect(() => {
+    cancelActiveExtractionRef.current = cancelActiveExtraction;
+  }, [cancelActiveExtraction]);
+
+  useEffect(() => {
     const subscription = player.addListener("statusChange", ({ status, error }) => {
+      if (status === "loading") {
+        setIsBuffering(true);
+        return;
+      }
       if (status === "error") {
+        setIsBuffering(false);
         const errorMessage = typeof error === "string" ? error : error?.message;
         const effectiveUri = resolvedVideoUri || currentVideoUri;
         const isAlreadyExtracted = Boolean(
@@ -575,15 +633,33 @@ export default function VideoPlayerScreen() {
               extractionAttemptedUrisRef.current.has(effectiveUri))
         );
         if (!isAlreadyExtracted && shouldAttemptFfmpegExtraction(effectiveUri || currentVideoUri || currentItem?.title || "", errorMessage)) {
-          void triggerFfmpegExtraction(effectiveUri || currentVideoUri!, currentItem?.title);
+          void triggerFfmpegExtractionRef.current(effectiveUri || currentVideoUri!, currentItem?.title);
           return;
         }
         if (errorMessage) setPlaybackError(errorMessage);
+        return;
       }
-      if (status === "readyToPlay") setPlaybackError(null);
+      if (status === "readyToPlay") {
+        setIsBuffering(false);
+        setPlaybackError(null);
+        // Guarantee instant autoplay once Media3 prepares the video source
+        if (wantsAutoPlayRef.current && !userPausedRef.current) {
+          try {
+            player.staysActiveInBackground = backgroundPlaybackRef.current;
+            player.showNowPlayingNotification = backgroundPlaybackRef.current;
+            if (!player.playing) player.play();
+            setIsPlaying(true);
+            wantsAutoPlayRef.current = false;
+          } catch {
+            // retry handled by first frame / safety timer
+          }
+        }
+      } else {
+        setIsBuffering(false);
+      }
     });
     return () => subscription.remove();
-  }, [player, currentVideoUri, currentItem?.title, resolvedVideoUri, triggerFfmpegExtraction]);
+  }, [player, currentVideoUri, currentItem?.title, resolvedVideoUri]);
 
   useEffect(() => {
     player.staysActiveInBackground = backgroundPlaybackEnabled;
@@ -605,6 +681,28 @@ export default function VideoPlayerScreen() {
   useEffect(() => {
     if (!currentVideoUri) return;
     let disposed = false;
+    wantsAutoPlayRef.current = true;
+    userPausedRef.current = false;
+    setIsPlaying(true);
+    setIsBuffering(true);
+    const retryTimers: Array<ReturnType<typeof setTimeout>> = [];
+    const ensurePlaying = () => {
+      if (disposed || !wantsAutoPlayRef.current || userPausedRef.current || playbackErrorRef.current) return;
+      try {
+        if (!player.playing) {
+          player.staysActiveInBackground = backgroundPlaybackRef.current;
+          player.showNowPlayingNotification = backgroundPlaybackRef.current;
+          player.play();
+          setIsPlaying(true);
+        } else {
+          wantsAutoPlayRef.current = false;
+          setIsBuffering(false);
+        }
+      } catch {
+        // ignore until native ready
+      }
+    };
+
     const loadForegroundVideo = async () => {
       const memoryPromise = currentItem?.id ? getPlaybackMemory(currentItem.id).catch(() => null) : Promise.resolve(null);
       lastSavedSecondRef.current = 0;
@@ -637,7 +735,7 @@ export default function VideoPlayerScreen() {
             artist: currentItem?.artist || "REMO PLAYER",
           },
         };
-        if (typeof player.replaceAsync === 'function') {
+        if (typeof player.replaceAsync === "function") {
           await player.replaceAsync(sourcePayload);
         } else {
           player.replace(sourcePayload);
@@ -645,6 +743,9 @@ export default function VideoPlayerScreen() {
         if (disposed) return;
         player.play();
         setIsPlaying(true);
+        retryTimers.push(setTimeout(ensurePlaying, 180));
+        retryTimers.push(setTimeout(ensurePlaying, 520));
+        retryTimers.push(setTimeout(ensurePlaying, 1000));
 
         const memory = await memoryPromise;
         if (disposed) return;
@@ -652,6 +753,7 @@ export default function VideoPlayerScreen() {
         const mode = videoSettingsRef.current.resumeMode;
         if (resumeAt > 4 && mode === "auto") {
           player.currentTime = resumeAt;
+          ensurePlaying();
           setActionHudText(`استئناف تلقائي عند ${formatDuration(resumeAt)}`);
         } else if (resumeAt > 4 && mode === "ask") {
           setResumePrompt({ seconds: resumeAt, visible: true });
@@ -663,20 +765,25 @@ export default function VideoPlayerScreen() {
       } catch (error) {
         const message = error instanceof Error ? error.message : "";
         if (!disposed && !extractionAttemptedUrisRef.current.has(playableUri) && shouldAttemptFfmpegExtraction(currentVideoUri || playableUri, message)) {
-          void triggerFfmpegExtraction(playableUri, currentItem?.title);
+          void triggerFfmpegExtractionRef.current(playableUri, currentItem?.title);
           return;
         }
-        if (!disposed) setPlaybackError("تعذر فتح هذا الفيديو عبر Media3. قد يكون الترميز غير مدعوم من جهاز Android أو أن الملف لم يعد متاحاً.");
+        if (!disposed) {
+          setIsBuffering(false);
+          setIsPlaying(false);
+          setPlaybackError("تعذر فتح هذا الفيديو عبر Media3. قد يكون الترميز غير مدعوم من جهاز Android أو أن الملف لم يعد متاحاً.");
+        }
       }
     };
     void loadForegroundVideo();
     return () => {
       disposed = true;
+      retryTimers.forEach(clearTimeout);
       if (resumeTimeoutRef.current) clearTimeout(resumeTimeoutRef.current);
       if (videoScrubCooldownRef.current) clearTimeout(videoScrubCooldownRef.current);
-      cancelActiveExtraction();
+      cancelActiveExtractionRef.current();
       try {
-        if (keepVideoAliveRef.current || videoBackgroundUri === currentVideoUri) return;
+        if (keepVideoAliveRef.current || videoBackgroundUriRef.current === currentVideoUri) return;
         player.pause();
         player.staysActiveInBackground = false;
         player.showNowPlayingNotification = false;
@@ -685,7 +792,8 @@ export default function VideoPlayerScreen() {
         // ignore
       }
     };
-  }, [currentVideoUri, currentItem?.artist, currentItem?.id, currentItem?.duration, currentItem?.title, player, cancelActiveExtraction, triggerFfmpegExtraction, videoBackgroundUri]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentVideoUri, currentItem?.id, player]);
 
   useEffect(() => {
     const subscription = AppState.addEventListener("change", (nextAppState) => {
@@ -1391,30 +1499,37 @@ export default function VideoPlayerScreen() {
     return <ScreenContainer><View style={styles.empty}><Text style={styles.emptyText}>اختر فيديو من مكتبتك أولاً.</Text><Pressable onPress={() => router.canGoBack() ? router.back() : router.replace(videoLibraryRoute as never)} style={styles.backButton}><Text style={styles.backText}>العودة للفيديوهات</Text></Pressable></View></ScreenContainer>;
   }
 
-  const rotateVideo = () => {
+  const toggleAutoRotateSensor = () => {
     if (Platform.OS === "web") return;
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
     if (autoRotateEnabled) {
       setAutoRotateEnabled(false);
       const lockTarget = isLandscape
         ? ScreenOrientation.OrientationLock.LANDSCAPE
         : ScreenOrientation.OrientationLock.PORTRAIT_UP;
       void ScreenOrientation.lockAsync(lockTarget).catch(() => undefined);
-      setActionHudText("تم إيقاف التدوير التلقائي (تثبيت الاتجاه)");
+      setActionHudText(isLandscape ? "تم تثبيت الوضع الأفقي" : "تم تثبيت الوضع العمودي");
     } else {
       setAutoRotateEnabled(true);
-      void ScreenOrientation.unlockAsync().catch(() => undefined);
-      setActionHudText("التدوير التلقائي حسب اتجاه الهاتف: مفعل");
+      void ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.ALL)
+        .catch(() => ScreenOrientation.unlockAsync().catch(() => undefined));
+      setActionHudText("التدوير التلقائي بحساس الهاتف: مفعل");
     }
   };
   const flipOrientationManually = () => {
     if (Platform.OS === "web") return;
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
     setAutoRotateEnabled(false);
-    const target = isLandscape
-      ? ScreenOrientation.OrientationLock.PORTRAIT_UP
-      : ScreenOrientation.OrientationLock.LANDSCAPE;
+    const nextKey = nextManualOrientationLock(isLandscape);
+    const target =
+      nextKey === "LANDSCAPE"
+        ? ScreenOrientation.OrientationLock.LANDSCAPE
+        : ScreenOrientation.OrientationLock.PORTRAIT_UP;
+    setSensorLandscape(nextKey === "LANDSCAPE");
     void ScreenOrientation.lockAsync(target).catch(() => undefined);
-    setActionHudText(isLandscape ? "تم التحويل إلى الوضع العمودي" : "تم التحويل إلى الوضع الأفقي");
+    setActionHudText(nextKey === "LANDSCAPE" ? "تم التدوير للوضع الأفقي" : "تم التدوير للوضع العمودي");
   };
+  const rotateVideo = flipOrientationManually;
   const toggleHdEnhance = () => {
     const next = !hdEnhanceActive;
     setHdEnhanceActive(next);
@@ -1467,6 +1582,16 @@ export default function VideoPlayerScreen() {
     }
   };
   const handleFirstFrame = () => {
+    setIsBuffering(false);
+    if (wantsAutoPlayRef.current && !userPausedRef.current && !playbackErrorRef.current) {
+      try {
+        if (!player.playing) player.play();
+        setIsPlaying(true);
+        wantsAutoPlayRef.current = false;
+      } catch {
+        // ignore
+      }
+    }
     setControlsVisible(true);
     setControlsActivity((activity) => activity + 1);
     if (Platform.OS === "web") return;
@@ -1523,7 +1648,15 @@ export default function VideoPlayerScreen() {
     setDisplayMode(mode);
   };
   const togglePlay = async () => {
-    if (player.playing) { player.pause(); setIsPlaying(false); return; }
+    if (player.playing) {
+      userPausedRef.current = true;
+      wantsAutoPlayRef.current = false;
+      player.pause();
+      setIsPlaying(false);
+      return;
+    }
+    userPausedRef.current = false;
+    wantsAutoPlayRef.current = false;
     player.staysActiveInBackground = backgroundPlaybackEnabled;
     player.showNowPlayingNotification = backgroundPlaybackEnabled;
     player.play();
@@ -1715,6 +1848,26 @@ export default function VideoPlayerScreen() {
         <View collapsable={false} {...panResponder.panHandlers} style={styles.gestureSurface} />
         <Pressable onPress={exitVideo} style={styles.persistentBack} accessibilityLabel="العودة إلى مجلد الفيديو"><MaterialIcons name="arrow-forward" size={25} color={colors.text} /></Pressable>
         <Pressable onPress={() => setSubtitlePanelOpen(true)} style={[styles.captionButton, subtitlePanelOpen && styles.captionButtonActive]} accessibilityLabel="فتح إعدادات الترجمة"><MaterialIcons name="closed-caption" size={23} color={subtitlePanelOpen ? colors.background : colors.text} /><Text style={[styles.captionButtonText, subtitlePanelOpen && styles.captionButtonTextActive]}>CC</Text></Pressable>
+        <Pressable
+          onPress={flipOrientationManually}
+          onLongPress={toggleAutoRotateSensor}
+          style={({ pressed }) => [
+            styles.persistentRotate,
+            autoRotateEnabled && styles.persistentRotateAuto,
+            pressed && styles.dimmed,
+          ]}
+          accessibilityRole="button"
+          accessibilityLabel={autoRotateEnabled ? "تدوير الشاشة (اضغط مطولاً للتحكم بالحساس)" : "تبديل أفقي أو عمودي"}
+        >
+          <MaterialIcons
+            name={autoRotateEnabled ? "screen-rotation" : isLandscape ? "stay-current-portrait" : "stay-current-landscape"}
+            size={19}
+            color={autoRotateEnabled ? colors.background : colors.cyan}
+          />
+          <Text style={[styles.persistentRotateText, autoRotateEnabled && styles.persistentRotateTextAuto]}>
+            {getOrientationStatusLabel(autoRotateEnabled, isLandscape)}
+          </Text>
+        </Pressable>
         {hdEnhanceActive ? <View pointerEvents="none" style={styles.hdEnhanceBadge}><MaterialIcons name="auto-fix-high" size={14} color="#06101A" /><Text style={styles.hdEnhanceBadgeText}>HD+ {detectedQualityLabel ?? "محسّن"}</Text></View> : null}
         {nightMode ? <View pointerEvents="none" style={styles.nightOverlay} /> : null}
         {subtitleEnabled && activeCue ? <View pointerEvents="none" style={[styles.subtitleOverlay, { backgroundColor: subtitleAppearance.backgroundColor }]}><Text style={[styles.subtitleText, { color: subtitleAppearance.color, fontSize: subtitleAppearance.fontSize, lineHeight: Math.round(subtitleAppearance.fontSize * 1.4) }]}>{activeCue.text}</Text></View> : null}
@@ -2028,10 +2181,14 @@ export default function VideoPlayerScreen() {
                         <Text style={styles.fineStepText}>+1ث</Text>
                       </Pressable>
                     </View>
-                    <View style={styles.progressTimeBadge}>
-                      <Text style={styles.progressTimeTotal}>{formatDuration(playbackDuration || currentItem.duration)}</Text>
-                      <MaterialIcons name="schedule" size={13} color={colors.muted} />
-                    </View>
+                    <Pressable onPress={() => setShowRemainingTime((v) => !v)} hitSlop={6} style={styles.progressTimeBadge} accessibilityLabel="تبديل الوقت الكلي والمتبقي">
+                      <Text style={styles.progressTimeTotal}>
+                        {showRemainingTime
+                          ? `-${formatDuration(Math.max(0, (playbackDuration || currentItem.duration) - effectivePlaybackTime))}`
+                          : formatDuration(playbackDuration || currentItem.duration)}
+                      </Text>
+                      <MaterialIcons name="schedule" size={13} color={showRemainingTime ? colors.cyan : colors.muted} />
+                    </Pressable>
                   </View>
                   <View
                     ref={progressTouchRef}
@@ -2150,6 +2307,9 @@ export default function VideoPlayerScreen() {
                   <Pressable onPress={exitVideo} style={[styles.quickIcon, { display: showTool("back") ? "flex" : "none" }, { backgroundColor: videoSettings.toolbarButtonColor, borderColor: videoSettings.toolbarBorderColor }]} accessibilityLabel="العودة للفيديوهات">
                     <MaterialIcons name="arrow-forward" size={20} color={colors.text} />
                   </Pressable>
+                  <Pressable onPress={flipOrientationManually} onLongPress={toggleAutoRotateSensor} style={[styles.quickIcon, { backgroundColor: videoSettings.toolbarButtonColor, borderColor: colors.cyan }]} accessibilityLabel="تدوير أفقي أو عمودي">
+                    <MaterialIcons name={isLandscape ? "stay-current-portrait" : "stay-current-landscape"} size={20} color={colors.cyan} />
+                  </Pressable>
                   <Pressable onPress={() => safeSeekBy(-videoSettings.seekInterval)} style={[styles.quickIcon, { display: showTool("rewind") ? "flex" : "none" }, { backgroundColor: videoSettings.toolbarButtonColor, borderColor: videoSettings.toolbarBorderColor }]} accessibilityLabel={`ترجيع ${videoSettings.seekInterval} ثانية`}>
                     <MaterialIcons name={rewindIconName} size={20} color={colors.text} />
                     {videoSettings.seekInterval === 15 ? <Text style={styles.seekBadgeText}>15</Text> : null}
@@ -2199,7 +2359,7 @@ export default function VideoPlayerScreen() {
                   <Pressable onPress={() => setSpeedModalOpen(true)} onLongPress={cycleSpeed} style={[styles.quickIcon, { display: showTool("speed") ? "flex" : "none" }, { backgroundColor: videoSettings.toolbarButtonColor, borderColor: videoSettings.toolbarBorderColor }, speed !== 1 && styles.quickIconActive]} accessibilityLabel="سرعة التشغيل">
                     <Text style={[styles.quickSpeed, speed !== 1 && { color: colors.background }]}>{speed}×</Text>
                   </Pressable>
-                  <Pressable onPress={rotateVideo} onLongPress={flipOrientationManually} style={[styles.quickIcon, { display: showTool("rotate") ? "flex" : "none" }, { backgroundColor: videoSettings.toolbarButtonColor, borderColor: videoSettings.toolbarBorderColor }, autoRotateEnabled && styles.quickIconActive]} accessibilityLabel={autoRotateEnabled ? "التدوير التلقائي مفعل" : "التدوير التلقائي متوقف"}>
+                  <Pressable onPress={toggleAutoRotateSensor} onLongPress={flipOrientationManually} style={[styles.quickIcon, { display: showTool("rotate") ? "flex" : "none" }, { backgroundColor: videoSettings.toolbarButtonColor, borderColor: videoSettings.toolbarBorderColor }, autoRotateEnabled && styles.quickIconActive]} accessibilityLabel={autoRotateEnabled ? "حساس التدوير التلقائي مفعل" : "تثبيت الاتجاه"}>
                     <MaterialIcons name={autoRotateEnabled ? "screen-rotation" : "screen-lock-rotation"} size={20} color={autoRotateEnabled ? colors.background : colors.text} />
                   </Pressable>
                   <Pressable onPress={() => setControlsLocked((locked) => !locked)} style={[styles.quickIcon, { display: showTool("lock") ? "flex" : "none" }, { backgroundColor: videoSettings.toolbarButtonColor, borderColor: videoSettings.toolbarBorderColor }, controlsLocked && styles.quickIconActive]}>
@@ -2247,8 +2407,18 @@ export default function VideoPlayerScreen() {
                     <Pressable onPress={() => void previousVideo()} style={styles.centerControl} accessibilityLabel="الفيديو السابق">
                       <MaterialIcons name="skip-previous" size={28} color={colors.text} />
                     </Pressable>
+                    <Pressable onPress={() => safeSeekBy(-videoSettings.seekInterval)} style={styles.centerSeekChip} accessibilityLabel={`رجوع ${videoSettings.seekInterval} ثانية`}>
+                      <MaterialIcons name={rewindIconName} size={22} color={colors.text} />
+                    </Pressable>
                     <Pressable onPress={() => void togglePlay()} style={[styles.centerControl, styles.centerPlay]} accessibilityLabel={isPlaying ? "إيقاف مؤقت" : "تشغيل"}>
-                      <MaterialIcons name={isPlaying ? "pause" : "play-arrow"} size={36} color={colors.background} />
+                      {isBuffering ? (
+                        <ActivityIndicator size="small" color={colors.background} />
+                      ) : (
+                        <MaterialIcons name={isPlaying ? "pause" : "play-arrow"} size={38} color={colors.background} />
+                      )}
+                    </Pressable>
+                    <Pressable onPress={() => safeSeekBy(videoSettings.seekInterval)} style={styles.centerSeekChip} accessibilityLabel={`تقديم ${videoSettings.seekInterval} ثانية`}>
+                      <MaterialIcons name={forwardIconName} size={22} color={colors.text} />
                     </Pressable>
                     <Pressable onPress={() => void nextVideo()} style={styles.centerControl} accessibilityLabel="الفيديو التالي">
                       <MaterialIcons name="skip-next" size={28} color={colors.text} />
@@ -2432,7 +2602,7 @@ const styles = StyleSheet.create({
   cinematicSurface: { aspectRatio: 2.25, marginVertical: 14 },
   videoContainer: { position: "absolute" },
   gestureSurface: { ...StyleSheet.absoluteFillObject, zIndex: 1, elevation: 1 },
-  videoTitleBar: { position: "absolute", top: 16, left: 16, right: 126, zIndex: 6, elevation: 6, minHeight: 46, paddingHorizontal: 12, borderRadius: 15, flexDirection: "row-reverse", alignItems: "center", gap: 8, backgroundColor: "rgba(1, 8, 16, 0.86)", borderWidth: 1, borderColor: "rgba(72, 207, 255, 0.42)", shadowColor: "#000", shadowOpacity: 0.4, shadowRadius: 8, shadowOffset: { width: 0, height: 3 } },
+  videoTitleBar: { position: "absolute", top: 16, left: 106, right: 126, zIndex: 6, elevation: 6, minHeight: 46, paddingHorizontal: 12, borderRadius: 16, flexDirection: "row-reverse", alignItems: "center", gap: 8, backgroundColor: "rgba(6, 14, 26, 0.88)", borderWidth: 1, borderColor: "rgba(72, 207, 255, 0.38)", shadowColor: "#000", shadowOpacity: 0.42, shadowRadius: 10, shadowOffset: { width: 0, height: 4 } },
   videoTitleTextViewport: { flex: 1, overflow: "hidden" },
   videoTitleText: { color: colors.text, fontSize: 13, fontWeight: "900", textAlign: "right" },
   videoTitleReveal: { position: "absolute", top: 0, left: 0, right: 0, height: 72, zIndex: 4 },
@@ -2537,7 +2707,8 @@ const styles = StyleSheet.create({
   bottomOverlayStack: { position: "absolute", left: "2%", right: "2%", bottom: 8, gap: 10, zIndex: 102, elevation: 102 },
   centerTransport: { alignSelf: "center", zIndex: 20, elevation: 20, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 12 },
   centerControl: { width: 52, height: 52, borderRadius: 26, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(1, 8, 16, 0.78)", borderWidth: 1, borderColor: "rgba(255,255,255,0.28)" },
-  centerPlay: { width: 64, height: 64, borderRadius: 32, backgroundColor: colors.cyan, borderColor: colors.cyan },
+  centerPlay: { width: 68, height: 68, borderRadius: 34, backgroundColor: colors.cyan, borderColor: "#FFFFFF", borderWidth: 1.5, shadowColor: colors.cyan, shadowOpacity: 0.55, shadowRadius: 14, shadowOffset: { width: 0, height: 4 }, elevation: 24 },
+  centerSeekChip: { width: 42, height: 42, borderRadius: 21, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(6, 14, 26, 0.8)", borderWidth: 1, borderColor: "rgba(255,255,255,0.22)" },
   centerBack: { width: 40, height: 40, borderRadius: 20, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(1, 8, 16, 0.78)", borderWidth: 1, borderColor: "rgba(255,255,255,0.28)" },
   overlay: { ...StyleSheet.absoluteFillObject, zIndex: 100, elevation: 100, justifyContent: "center", alignItems: "center", backgroundColor: "rgba(0, 8, 15, 0.18)", paddingVertical: 10 },
   toolbarCenter: { width: "100%", alignSelf: "center" },
@@ -2811,6 +2982,35 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   hdEnhanceBadgeText: { color: "#06101A", fontSize: 10, fontWeight: "900" },
+  persistentRotate: {
+    position: "absolute",
+    top: 18,
+    left: 16,
+    zIndex: 7,
+    elevation: 7,
+    height: 44,
+    paddingHorizontal: 11,
+    borderRadius: 16,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 5,
+    backgroundColor: "rgba(6, 14, 26, 0.88)",
+    borderWidth: 1.2,
+    borderColor: "rgba(46, 197, 255, 0.55)",
+  },
+  persistentRotateAuto: {
+    backgroundColor: colors.cyan,
+    borderColor: colors.cyan,
+  },
+  persistentRotateText: {
+    color: colors.cyan,
+    fontSize: 11,
+    fontWeight: "900",
+  },
+  persistentRotateTextAuto: {
+    color: "#06101A",
+  },
 });
 
 

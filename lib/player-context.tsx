@@ -208,12 +208,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       try {
         releaseAudioPlayer();
         setVideoBackgroundUri(null);
-        try {
-          videoPlayer.pause();
-        } catch {
-          // ignore
-        }
-        setIsPlaying(false);
+        setIsPlaying(true);
         // خيار المستخدم يقرر الإيقاف عند انتقال التطبيق للخلفية، لكن جلسة
         // الصوت نفسها يجب أن تبقى مهيأة بدون حجب الانتقال الفوري لشاشة الفيديو.
         void prepareAudioSession(true);

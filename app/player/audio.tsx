@@ -20,6 +20,7 @@ import { useRouter, useLocalSearchParams } from "expo-router";
 import MaterialIcons from "@expo/vector-icons/MaterialIcons";
 import { LinearGradient } from "expo-linear-gradient";
 import { useRef, useState, useEffect, useMemo, useCallback } from "react";
+import * as DocumentPicker from "expo-document-picker";
 import * as Sharing from "expo-sharing";
 import * as ImagePicker from "expo-image-picker";
 import * as FileSystem from "expo-file-system/legacy";
@@ -35,6 +36,7 @@ import { resolveAudioProgressSeek } from "@/lib/audio-progress";
 import { applyAbsoluteAudioBoost, getSystemMusicVolume, setSystemMusicVolume } from "@/lib/native-audio-controls";
 import { resolveLocalVolume } from "@/lib/video-gesture";
 import { activeLyricIndex, loadChromaShape, parseSyncedLyrics, saveChromaShape, type ChromaShape } from "@/lib/audio-visualizer";
+import { getLyricsSourceLabel, loadTrackLyrics, parsePlainLyricsLines, type LyricsSourceKind } from "@/lib/lyrics-loader";
 import {
   getStoredPlayerTheme,
   savePlayerThemeId,
@@ -124,7 +126,50 @@ export default function AudioPlayerScreen() {
   const volumeGestureMovedRef = useRef(false);
   const lastVolumeWriteRef = useRef(0);
   const volumeHudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const syncedLyrics = useMemo(() => parseSyncedLyrics(currentItem?.lyrics), [currentItem?.lyrics]);
+  const [fullLyricsModalVisible, setFullLyricsModalVisible] = useState(false);
+  const [resolvedLyricsRaw, setResolvedLyricsRaw] = useState<string>(currentItem?.lyrics ?? "");
+  const [lyricsSource, setLyricsSource] = useState<LyricsSourceKind | null>(currentItem?.lyrics?.trim() ? "saved" : null);
+  const [lyricsLoading, setLyricsLoading] = useState(false);
+  const discLyricsScrollRef = useRef<ScrollView>(null);
+  const modalLyricsScrollRef = useRef<ScrollView>(null);
+
+  useEffect(() => {
+    let active = true;
+    if (!currentItem) {
+      setResolvedLyricsRaw("");
+      setLyricsSource(null);
+      return;
+    }
+    if (currentItem.lyrics?.trim()) {
+      setResolvedLyricsRaw(currentItem.lyrics.trim());
+      setLyricsSource("saved");
+      return;
+    }
+    setLyricsLoading(true);
+    setResolvedLyricsRaw("");
+    setLyricsSource(null);
+    void loadTrackLyrics(currentItem)
+      .then((loaded) => {
+        if (!active) return;
+        if (loaded) {
+          setResolvedLyricsRaw(loaded.raw);
+          setLyricsSource(loaded.source);
+        } else {
+          setResolvedLyricsRaw("");
+          setLyricsSource(null);
+        }
+      })
+      .finally(() => {
+        if (active) setLyricsLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [currentItem?.id, currentItem?.uri, currentItem?.lyrics, currentItem?.title]);
+
+  const syncedLyrics = useMemo(() => parseSyncedLyrics(resolvedLyricsRaw), [resolvedLyricsRaw]);
+  const plainLyricsLines = useMemo(() => parsePlainLyricsLines(resolvedLyricsRaw), [resolvedLyricsRaw]);
+  const hasAnyLyrics = syncedLyrics.length > 0 || plainLyricsLines.length > 0;
   const pendingAudioSeek = pendingAudioSeekRef.current;
   const effectiveTime = isScrubbing
     ? scrubbingTime
@@ -140,6 +185,47 @@ export default function AudioPlayerScreen() {
   }, [currentTime]);
 
   const activeSyncedLyric = activeLyricIndex(syncedLyrics, effectiveTime);
+  useEffect(() => {
+    if (activeSyncedLyric < 0) return;
+    if (showLyricsOnDisc) {
+      discLyricsScrollRef.current?.scrollTo({
+        y: Math.max(0, activeSyncedLyric * 34 - 52),
+        animated: true,
+      });
+    }
+    if (fullLyricsModalVisible) {
+      modalLyricsScrollRef.current?.scrollTo({
+        y: Math.max(0, activeSyncedLyric * 48 - 140),
+        animated: true,
+      });
+    }
+  }, [activeSyncedLyric, showLyricsOnDisc, fullLyricsModalVisible]);
+
+  const handleImportLyricsFile = async () => {
+    if (!currentItem) return;
+    try {
+      const result = await DocumentPicker.getDocumentAsync({
+        type: ["text/plain", "application/octet-stream", "*/*"],
+        copyToCacheDirectory: true,
+      });
+      if (result.canceled || !result.assets?.[0]?.uri) return;
+      const text = await FileSystem.readAsStringAsync(result.assets[0].uri, {
+        encoding: FileSystem.EncodingType.UTF8,
+      });
+      const trimmed = text?.trim();
+      if (!trimmed) {
+        Alert.alert("ملف فارغ", "لم يتم العثور على نص داخل ملف الكلمات المختار.");
+        return;
+      }
+      setResolvedLyricsRaw(trimmed);
+      setLyricsSource("lrc");
+      setEditedLyrics(trimmed);
+      await updateMediaItem(currentItem.id, { lyrics: trimmed });
+      Alert.alert("تم استيراد الكلمات", "تم ربط ملف الكلمات بالأغنية وحفظه بنجاح.");
+    } catch {
+      Alert.alert("تعذر استيراد الملف", "اختر ملف كلمات بصيغة .lrc أو .txt وحاول مجدداً.");
+    }
+  };
 
   useEffect(() => {
     let isMounted = true;
@@ -621,7 +707,10 @@ export default function AudioPlayerScreen() {
   // Save Edited Lyrics
   const handleSaveLyrics = async () => {
     if (!currentItem) return;
-    await updateMediaItem(currentItem.id, { lyrics: editedLyrics.trim() });
+    const cleaned = editedLyrics.trim();
+    setResolvedLyricsRaw(cleaned);
+    setLyricsSource(cleaned ? "saved" : null);
+    await updateMediaItem(currentItem.id, { lyrics: cleaned });
     setLyricsModalVisible(false);
     Alert.alert("تم الحفظ", "تم حفظ الكلمات بنجاح.");
   };
@@ -872,13 +961,36 @@ export default function AudioPlayerScreen() {
             >
               {showLyricsOnDisc ? (
                 <View style={styles.lyricsDiscContainer}>
-                  <Text style={styles.lyricsDiscTitle}>كلمات الأغنية</Text>
+                  <Text style={styles.lyricsDiscTitle}>
+                    {hasAnyLyrics ? getLyricsSourceLabel(lyricsSource, syncedLyrics.length > 0) : "كلمات الأغنية"}
+                  </Text>
                   <ScrollView
+                    ref={discLyricsScrollRef}
                     nestedScrollEnabled
                     showsVerticalScrollIndicator={false}
                     contentContainerStyle={styles.lyricsScrollContent}
                   >
-                    {syncedLyrics.length > 0 ? syncedLyrics.map((line, index) => <Text key={`${line.time}-${index}`} style={[styles.lyricsBodyText, index === activeSyncedLyric && styles.lyricsActiveLine]}>{line.text}</Text>) : <Text style={styles.lyricsBodyText}>{currentItem.lyrics || "لا توجد كلمات مرفقة حالياً.\nانقر على الخيارات لإضافة الكلمات."}</Text>}
+                    {lyricsLoading ? (
+                      <Text style={styles.lyricsBodyText}>جارٍ البحث عن الكلمات...</Text>
+                    ) : syncedLyrics.length > 0 ? (
+                      syncedLyrics.map((line, index) => (
+                        <Pressable key={`${line.time}-${index}`} onPress={() => void seekTo(line.time)}>
+                          <Text style={[styles.lyricsBodyText, index === activeSyncedLyric && styles.lyricsActiveLine]}>
+                            {line.text}
+                          </Text>
+                        </Pressable>
+                      ))
+                    ) : plainLyricsLines.length > 0 ? (
+                      plainLyricsLines.map((line, index) => (
+                        <Text key={`plain-${index}`} style={styles.lyricsBodyText}>
+                          {line}
+                        </Text>
+                      ))
+                    ) : (
+                      <Text style={styles.lyricsBodyText}>
+                        لا توجد كلمات مرفقة حالياً.{"\n"}استورد ملف .lrc أو أضفها يدوياً من الأسفل.
+                      </Text>
+                    )}
                   </ScrollView>
                   <Text style={styles.lyricsBackHint}>انقر للعودة لصورة الغلاف</Text>
                 </View>
@@ -901,11 +1013,12 @@ export default function AudioPlayerScreen() {
             {/* Sub-disc Action Buttons: Lyrics and Change Cover Art */}
             <View style={styles.discButtonsRow}>
               <Pressable
-                onPress={() => setShowLyricsOnDisc((prev) => !prev)}
-                style={({ pressed }) => [styles.lyricsPillButton, pressed && { opacity: 0.85 }]}
+                onPress={() => setFullLyricsModalVisible(true)}
+                onLongPress={() => setShowLyricsOnDisc((prev) => !prev)}
+                style={({ pressed }) => [styles.lyricsPillButton, hasAnyLyrics && styles.lyricsPillButtonActive, pressed && { opacity: 0.85 }]}
               >
-                <Text style={styles.lyricsPillText}>
-                  {showLyricsOnDisc ? "عرض صورة الغلاف" : "كلمات الأغنية"}
+                <Text style={[styles.lyricsPillText, hasAnyLyrics && styles.lyricsPillTextActive]}>
+                  {hasAnyLyrics ? "عرض الكلمات كاملة" : "كلمات الأغنية"}
                 </Text>
               </Pressable>
 
@@ -956,6 +1069,32 @@ export default function AudioPlayerScreen() {
               </Pressable>
             </View>
           </View>
+
+          {/* Live Synced Lyric Preview Strip */}
+          {hasAnyLyrics ? (
+            <Pressable
+              onPress={() => setFullLyricsModalVisible(true)}
+              style={({ pressed }) => [styles.liveLyricStrip, pressed && { opacity: 0.82 }]}
+              accessibilityLabel="فتح عرض الكلمات الكاملة"
+            >
+              <MaterialIcons name="lyrics" size={16} color="#00F2FE" />
+              <View style={styles.liveLyricTextWrap}>
+                <Text numberOfLines={1} style={styles.liveLyricCurrent}>
+                  {syncedLyrics.length > 0
+                    ? syncedLyrics[Math.max(0, activeSyncedLyric)]?.text
+                    : plainLyricsLines[0]}
+                </Text>
+                {(syncedLyrics.length > 1 && syncedLyrics[Math.max(0, activeSyncedLyric) + 1]) || plainLyricsLines[1] ? (
+                  <Text numberOfLines={1} style={styles.liveLyricNext}>
+                    {syncedLyrics.length > 1
+                      ? syncedLyrics[Math.max(0, activeSyncedLyric) + 1]?.text
+                      : plainLyricsLines[1]}
+                  </Text>
+                ) : null}
+              </View>
+              <MaterialIcons name="open-in-full" size={15} color="#A098B2" />
+            </Pressable>
+          ) : null}
 
           {/* Quick Pro Audio Strip: Speed, Booster, Equalizer, A-B, Queue */}
           <View style={styles.proStrip}>
@@ -1280,6 +1419,91 @@ export default function AudioPlayerScreen() {
               </Pressable>
             </View>
           </Pressable>
+        </Modal>
+
+        {/* Full-Screen Synced Lyrics Modal */}
+        <Modal
+          visible={fullLyricsModalVisible}
+          transparent
+          animationType="slide"
+          onRequestClose={() => setFullLyricsModalVisible(false)}
+        >
+          <View style={styles.fullLyricsBackdrop}>
+            <View style={styles.fullLyricsSheet}>
+              <View style={styles.fullLyricsHeader}>
+                <View style={styles.fullLyricsHeaderCopy}>
+                  <Text numberOfLines={1} style={styles.fullLyricsTitle}>{currentItem.title}</Text>
+                  <Text style={styles.fullLyricsSubtitle}>
+                    {hasAnyLyrics
+                      ? `${getLyricsSourceLabel(lyricsSource, syncedLyrics.length > 0)} · ${syncedLyrics.length || plainLyricsLines.length} سطر`
+                      : "لا توجد كلمات محفوظة لهذا المقطع"}
+                  </Text>
+                </View>
+                <Pressable onPress={() => setFullLyricsModalVisible(false)} style={styles.fullLyricsClose} accessibilityLabel="إغلاق الكلمات">
+                  <MaterialIcons name="close" size={22} color="#FFFFFF" />
+                </Pressable>
+              </View>
+
+              <ScrollView
+                ref={modalLyricsScrollRef}
+                showsVerticalScrollIndicator={false}
+                contentContainerStyle={styles.fullLyricsScroll}
+              >
+                {lyricsLoading ? (
+                  <Text style={styles.fullLyricsEmptyText}>جارٍ قراءة الكلمات من الملف أو المجلد...</Text>
+                ) : syncedLyrics.length > 0 ? (
+                  syncedLyrics.map((line, index) => {
+                    const isActive = index === activeSyncedLyric;
+                    return (
+                      <Pressable
+                        key={`full-${line.time}-${index}`}
+                        onPress={() => void seekTo(line.time)}
+                        style={[styles.fullLyricLineRow, isActive && styles.fullLyricLineRowActive]}
+                      >
+                        <Text style={[styles.fullLyricLineText, isActive && styles.fullLyricLineTextActive]}>
+                          {line.text}
+                        </Text>
+                        <Text style={[styles.fullLyricTimestamp, isActive && styles.fullLyricTimestampActive]}>
+                          {formatDuration(line.time)}
+                        </Text>
+                      </Pressable>
+                    );
+                  })
+                ) : plainLyricsLines.length > 0 ? (
+                  plainLyricsLines.map((line, index) => (
+                    <Text key={`full-plain-${index}`} style={styles.fullLyricPlainText}>
+                      {line}
+                    </Text>
+                  ))
+                ) : (
+                  <View style={styles.fullLyricsEmptyWrap}>
+                    <MaterialIcons name="lyrics" size={44} color="#00F2FE" />
+                    <Text style={styles.fullLyricsEmptyText}>
+                      ضع ملف كلمات بنفس اسم الأغنية بصيغة .lrc في نفس المجلد ليظهر تلقائياً، أو استورده/اكتبه الآن:
+                    </Text>
+                  </View>
+                )}
+              </ScrollView>
+
+              <View style={styles.fullLyricsActions}>
+                <Pressable onPress={() => void handleImportLyricsFile()} style={styles.fullLyricsActionBtn}>
+                  <MaterialIcons name="file-open" size={18} color="#06101A" />
+                  <Text style={styles.fullLyricsActionBtnText}>استيراد .lrc / .txt</Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => {
+                    setEditedLyrics(resolvedLyricsRaw || currentItem.lyrics || "");
+                    setFullLyricsModalVisible(false);
+                    setLyricsModalVisible(true);
+                  }}
+                  style={[styles.fullLyricsActionBtn, styles.fullLyricsActionBtnSecondary]}
+                >
+                  <MaterialIcons name="edit" size={18} color="#FFFFFF" />
+                  <Text style={[styles.fullLyricsActionBtnText, { color: "#FFFFFF" }]}>تحرير الكلمات</Text>
+                </Pressable>
+              </View>
+            </View>
+          </View>
         </Modal>
 
         {/* Edit Lyrics Modal */}
@@ -2145,6 +2369,176 @@ const styles = StyleSheet.create({
   },
 
   // Lyrics Input
+  lyricsPillButtonActive: {
+    backgroundColor: "rgba(0, 242, 254, 0.16)",
+    borderColor: "rgba(0, 242, 254, 0.55)",
+  },
+  lyricsPillTextActive: {
+    color: "#00F2FE",
+    fontWeight: "800",
+  },
+  liveLyricStrip: {
+    marginHorizontal: 20,
+    marginTop: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: 16,
+    backgroundColor: "rgba(18, 10, 34, 0.78)",
+    borderWidth: 1,
+    borderColor: "rgba(0, 242, 254, 0.28)",
+    flexDirection: "row-reverse",
+    alignItems: "center",
+    gap: 10,
+  },
+  liveLyricTextWrap: {
+    flex: 1,
+    alignItems: "center",
+  },
+  liveLyricCurrent: {
+    color: "#00F2FE",
+    fontSize: 13.5,
+    fontWeight: "800",
+    textAlign: "center",
+  },
+  liveLyricNext: {
+    color: "rgba(255,255,255,0.52)",
+    fontSize: 11.5,
+    marginTop: 2,
+    textAlign: "center",
+  },
+  fullLyricsBackdrop: {
+    flex: 1,
+    backgroundColor: "rgba(4, 4, 12, 0.92)",
+    justifyContent: "flex-end",
+  },
+  fullLyricsSheet: {
+    height: "84%",
+    backgroundColor: "#0E091B",
+    borderTopLeftRadius: 28,
+    borderTopRightRadius: 28,
+    borderTopWidth: 1,
+    borderColor: "rgba(0, 242, 254, 0.3)",
+    paddingHorizontal: 18,
+    paddingTop: 16,
+    paddingBottom: 22,
+  },
+  fullLyricsHeader: {
+    flexDirection: "row-reverse",
+    alignItems: "center",
+    gap: 10,
+    paddingBottom: 12,
+    borderBottomWidth: 1,
+    borderBottomColor: "rgba(255,255,255,0.08)",
+  },
+  fullLyricsHeaderCopy: {
+    flex: 1,
+    alignItems: "flex-end",
+  },
+  fullLyricsTitle: {
+    color: "#FFFFFF",
+    fontSize: 16,
+    fontWeight: "900",
+  },
+  fullLyricsSubtitle: {
+    color: "#00F2FE",
+    fontSize: 11.5,
+    marginTop: 2,
+    fontWeight: "700",
+  },
+  fullLyricsClose: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "rgba(255,255,255,0.09)",
+  },
+  fullLyricsScroll: {
+    paddingVertical: 18,
+    gap: 6,
+  },
+  fullLyricLineRow: {
+    flexDirection: "row-reverse",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 14,
+  },
+  fullLyricLineRowActive: {
+    backgroundColor: "rgba(0, 242, 254, 0.14)",
+    borderWidth: 1,
+    borderColor: "rgba(0, 242, 254, 0.45)",
+  },
+  fullLyricLineText: {
+    flex: 1,
+    color: "rgba(255,255,255,0.68)",
+    fontSize: 15,
+    lineHeight: 24,
+    textAlign: "right",
+    fontWeight: "600",
+  },
+  fullLyricLineTextActive: {
+    color: "#00F2FE",
+    fontSize: 18,
+    fontWeight: "900",
+  },
+  fullLyricTimestamp: {
+    color: "rgba(255,255,255,0.36)",
+    fontSize: 11,
+    fontWeight: "700",
+  },
+  fullLyricTimestampActive: {
+    color: "#00F2FE",
+  },
+  fullLyricPlainText: {
+    color: "#FFFFFF",
+    fontSize: 16,
+    lineHeight: 28,
+    textAlign: "center",
+    paddingVertical: 4,
+  },
+  fullLyricsEmptyWrap: {
+    alignItems: "center",
+    justifyContent: "center",
+    paddingVertical: 48,
+    gap: 12,
+    paddingHorizontal: 20,
+  },
+  fullLyricsEmptyText: {
+    color: "rgba(255,255,255,0.7)",
+    fontSize: 14,
+    lineHeight: 22,
+    textAlign: "center",
+  },
+  fullLyricsActions: {
+    flexDirection: "row-reverse",
+    gap: 10,
+    paddingTop: 12,
+    borderTopWidth: 1,
+    borderTopColor: "rgba(255,255,255,0.08)",
+  },
+  fullLyricsActionBtn: {
+    flex: 1,
+    height: 44,
+    borderRadius: 14,
+    backgroundColor: "#00F2FE",
+    flexDirection: "row-reverse",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+  },
+  fullLyricsActionBtnSecondary: {
+    backgroundColor: "rgba(255,255,255,0.12)",
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.18)",
+  },
+  fullLyricsActionBtnText: {
+    color: "#06101A",
+    fontSize: 13,
+    fontWeight: "900",
+  },
   lyricsTextInput: {
     minHeight: 140,
     maxHeight: 220,
