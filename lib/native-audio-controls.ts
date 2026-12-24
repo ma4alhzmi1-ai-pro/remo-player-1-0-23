@@ -21,12 +21,26 @@ type NativeAndroidAudioControls = {
     bass: number,
     virtualizer: number,
     room?: string,
+    sessionId?: number,
   ) => Promise<boolean>;
   extractAudioTrackNativeAsync?: (inputUri: string, outputPath: string) => Promise<boolean>;
   remuxToMp4NativeAsync?: (inputUri: string, outputPath: string) => Promise<boolean>;
 };
 
 const nativeControls = AudioModule as unknown as NativeAndroidAudioControls;
+let activeMediaSessionId: number | undefined;
+
+export function setActiveMediaAudioSessionId(sessionId?: number | null): void {
+  if (typeof sessionId === "number" && Number.isFinite(sessionId) && sessionId > 0) {
+    activeMediaSessionId = Math.round(sessionId);
+  } else {
+    activeMediaSessionId = undefined;
+  }
+}
+
+export function getActiveMediaAudioSessionId(): number | undefined {
+  return activeMediaSessionId;
+}
 
 const clampVolume = (value: number) => Math.max(0, Math.min(2.0, Number.isFinite(value) ? value : 0));
 
@@ -72,8 +86,13 @@ export async function getVolumeBoost(): Promise<number> {
 }
 
 /** يربط منحنى المعادل والتردد بالمشغل الصوتي الحالي في Android عند توفر AudioEffect. */
-export async function applyNativeAudioEffects(settings: NativeEqualizerSettings): Promise<boolean> {
+export async function applyNativeAudioEffects(
+  settings: NativeEqualizerSettings,
+  sessionId?: number,
+): Promise<boolean> {
   if (Platform.OS !== "android" || !nativeControls.applyAudioEffectsAsync) return false;
+  const resolvedSessionId =
+    typeof sessionId === "number" && sessionId > 0 ? Math.round(sessionId) : activeMediaSessionId;
   try {
     return await nativeControls.applyAudioEffectsAsync(
       settings.enabled,
@@ -81,6 +100,7 @@ export async function applyNativeAudioEffects(settings: NativeEqualizerSettings)
       Math.max(0, Math.min(100, settings.bass)),
       Math.max(0, Math.min(100, settings.virtualizer)),
       settings.room ?? "none",
+      resolvedSessionId,
     );
   } catch {
     return false;

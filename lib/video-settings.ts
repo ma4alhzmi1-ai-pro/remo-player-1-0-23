@@ -1,7 +1,7 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 
 export type ToolbarPosition = "center" | "top" | "bottom" | "left" | "right";
-export type ProgressPosition = "center" | "bottom";
+export type ProgressPosition = "top" | "center" | "bottom";
 export type ProgressDirection = "rtl" | "ltr";
 export type ProgressStyle = "line" | "thick" | "glow" | "dashed";
 export type ProgressThumbStyle = "circle" | "square" | "diamond";
@@ -155,7 +155,7 @@ export function normalizeVideoSettings(value: Partial<VideoSettings> | null | un
       typeof value?.toolbarBorderColor === "string" && value.toolbarBorderColor
         ? value.toolbarBorderColor
         : DEFAULT_VIDEO_SETTINGS.toolbarBorderColor,
-    progressPosition: value?.progressPosition === "center" ? "center" : DEFAULT_VIDEO_SETTINGS.progressPosition,
+    progressPosition: value?.progressPosition === "top" || value?.progressPosition === "center" ? value.progressPosition : DEFAULT_VIDEO_SETTINGS.progressPosition,
     progressStyle:
       value?.progressStyle === "thick" || value?.progressStyle === "glow" || value?.progressStyle === "dashed"
         ? value.progressStyle

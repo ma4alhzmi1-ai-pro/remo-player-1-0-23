@@ -41,4 +41,10 @@ describe("video playback engine selection", () => {
     expect(adaptive.betterTrack?.id).toBe("hd");
     expect(adaptive.needsUpscale).toBe(false);
   });
+
+  it("classifies 2K QHD, 4K UHD, and 8K UHD high-resolution tracks accurately", () => {
+    expect(analyzeVideoResolutionQuality([{ size: { width: 2560, height: 1440 }, isSupported: true }]).currentLabel).toBe("2K QHD");
+    expect(analyzeVideoResolutionQuality([{ size: { width: 3840, height: 2160 }, isSupported: true }]).currentLabel).toBe("4K UHD");
+    expect(analyzeVideoResolutionQuality([{ size: { width: 7680, height: 4320 }, isSupported: true }]).currentLabel).toBe("8K UHD");
+  });
 });

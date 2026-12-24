@@ -17,7 +17,8 @@ import { isPictureInPictureSupported, VideoView, type AudioTrack, type SubtitleT
 import { colors, formatDuration } from "@/components/remo-ui";
 import { ScreenContainer } from "@/components/screen-container";
 import { getPlaybackMemory, resumePosition, savePlaybackMemory } from "@/lib/playback-memory";
-import { getSystemMusicVolume, setSystemMusicVolume } from "@/lib/native-audio-controls";
+import { applyNativeAudioEffects, getSystemMusicVolume, setActiveMediaAudioSessionId, setSystemMusicVolume } from "@/lib/native-audio-controls";
+import { loadEqualizerSettings } from "@/lib/equalizer-storage";
 import { logPlayerDiagnostic } from "@/lib/player-diagnostics";
 import { usePlayer } from "@/lib/player-context";
 import { SUBTITLE_STYLE_PRESETS, defaultSubtitleAppearance, loadLocalSubtitles, loadSubtitleAppearance, loadSubtitleOffset, saveLocalSubtitles, saveSubtitleAppearance, saveSubtitleOffset, type LocalSubtitleTrack } from "@/lib/subtitle-store";
@@ -312,6 +313,31 @@ export default function VideoPlayerScreen() {
   }, [actionHudText]);
 
   const player = sharedVideoPlayer;
+  const syncVideoAudioSessionAndEq = useCallback(() => {
+    if (Platform.OS !== "android") return;
+    try {
+      const rawSid = Number((player as any).audioSessionId ?? 0);
+      const sid = Number.isFinite(rawSid) && rawSid > 0 ? Math.round(rawSid) : undefined;
+      setActiveMediaAudioSessionId(sid);
+      if (sid) {
+        void loadEqualizerSettings().then((eq) => {
+          void applyNativeAudioEffects(eq, sid);
+        });
+      }
+    } catch {
+      // ignore if native session not exposed yet
+    }
+  }, [player]);
+  useFocusEffect(
+    useCallback(() => {
+      syncVideoAudioSessionAndEq();
+    }, [syncVideoAudioSessionAndEq]),
+  );
+  useEffect(() => {
+    return () => {
+      setActiveMediaAudioSessionId(undefined);
+    };
+  }, []);
   useEffect(() => {
     logPlayerDiagnostic({
       event: "video-layer-config",
@@ -642,6 +668,7 @@ export default function VideoPlayerScreen() {
       if (status === "readyToPlay") {
         setIsBuffering(false);
         setPlaybackError(null);
+        syncVideoAudioSessionAndEq();
         // Guarantee instant autoplay once Media3 prepares the video source
         if (wantsAutoPlayRef.current && !userPausedRef.current) {
           try {
@@ -1583,6 +1610,7 @@ export default function VideoPlayerScreen() {
   };
   const handleFirstFrame = () => {
     setIsBuffering(false);
+    syncVideoAudioSessionAndEq();
     if (wantsAutoPlayRef.current && !userPausedRef.current && !playbackErrorRef.current) {
       try {
         if (!player.playing) player.play();
@@ -1868,7 +1896,18 @@ export default function VideoPlayerScreen() {
             {getOrientationStatusLabel(autoRotateEnabled, isLandscape)}
           </Text>
         </Pressable>
-        {hdEnhanceActive ? <View pointerEvents="none" style={styles.hdEnhanceBadge}><MaterialIcons name="auto-fix-high" size={14} color="#06101A" /><Text style={styles.hdEnhanceBadgeText}>HD+ {detectedQualityLabel ?? "محسّن"}</Text></View> : null}
+        {hdEnhanceActive || (detectedQualityLabel && /2K|4K|8K/i.test(detectedQualityLabel)) ? (
+          <View pointerEvents="none" style={[styles.hdEnhanceBadge, !hdEnhanceActive && styles.uhdQualityBadge]}>
+            <MaterialIcons
+              name={hdEnhanceActive ? "auto-fix-high" : "hd"}
+              size={14}
+              color={hdEnhanceActive ? "#06101A" : "#7DF9FF"}
+            />
+            <Text style={[styles.hdEnhanceBadgeText, !hdEnhanceActive && styles.uhdQualityBadgeText]}>
+              {hdEnhanceActive ? `HD+ ${detectedQualityLabel ?? "محسّن"}` : detectedQualityLabel}
+            </Text>
+          </View>
+        ) : null}
         {nightMode ? <View pointerEvents="none" style={styles.nightOverlay} /> : null}
         {subtitleEnabled && activeCue ? <View pointerEvents="none" style={[styles.subtitleOverlay, { backgroundColor: subtitleAppearance.backgroundColor }]}><Text style={[styles.subtitleText, { color: subtitleAppearance.color, fontSize: subtitleAppearance.fontSize, lineHeight: Math.round(subtitleAppearance.fontSize * 1.4) }]}>{activeCue.text}</Text></View> : null}
         {volumeHud ? (
@@ -2389,13 +2428,24 @@ export default function VideoPlayerScreen() {
             );
 
             const hasBottomStack = videoSettings.toolbarPosition === "bottom" || videoSettings.progressPosition === "bottom";
+            const progressAtTop = videoSettings.progressPosition === "top";
+            const toolbarAtTop = videoSettings.toolbarPosition === "top";
             return (
               <>
-                {videoSettings.toolbarPosition === "top" || videoSettings.toolbarPosition === "left" || videoSettings.toolbarPosition === "right" ? controlDockView : null}
+                {progressAtTop ? (
+                  <View style={styles.progressTopDock} pointerEvents="box-none">
+                    {progressDockView}
+                  </View>
+                ) : null}
+                {toolbarAtTop || videoSettings.toolbarPosition === "left" || videoSettings.toolbarPosition === "right" ? (
+                  <View style={toolbarAtTop && progressAtTop ? styles.toolbarTopBelowProgress : undefined} pointerEvents="box-none">
+                    {controlDockView}
+                  </View>
+                ) : null}
                 <View
                   style={[
                     styles.centerOverlayStack,
-                    videoSettings.toolbarPosition === "top" && { top: 130 },
+                    toolbarAtTop && progressAtTop ? { top: 196 } : toolbarAtTop ? { top: 130 } : progressAtTop ? { top: 136 } : null,
                     hasBottomStack && { bottom: memoryCapsules.length > 0 ? 150 : 112 },
                   ]}
                   pointerEvents="box-none"
@@ -2716,7 +2766,9 @@ const styles = StyleSheet.create({
   toolbarBottom: { width: "100%", alignSelf: "center" },
   toolbarLeft: { position: "absolute", left: 12, top: 72, width: "44%", alignSelf: "flex-start" },
   toolbarRight: { position: "absolute", right: 12, top: 72, width: "44%", alignSelf: "flex-end" },
-  progressDock: { width: "100%", direction: "ltr", paddingVertical: 7, paddingHorizontal: 10, borderRadius: 16, backgroundColor: "rgba(5, 13, 24, 0.94)", borderWidth: 1, borderColor: "rgba(255,255,255,0.18)", zIndex: 102, elevation: 102 },
+  progressTopDock: { position: "absolute", top: 64, left: "2%", right: "2%", zIndex: 102, elevation: 102 },
+  toolbarTopBelowProgress: { position: "absolute", top: 66, left: 0, right: 0, zIndex: 101, elevation: 101 },
+  progressDock: { width: "100%", direction: "ltr", paddingVertical: 4, paddingHorizontal: 10, borderRadius: 0, backgroundColor: "transparent", borderWidth: 0, borderColor: "transparent", zIndex: 102, elevation: 102 },
   controlDock: { width: "100%", alignSelf: "center", marginHorizontal: 0, paddingVertical: 6, paddingHorizontal: 8, borderRadius: 16, backgroundColor: "rgba(5, 13, 24, 0.94)", borderWidth: 1, borderColor: "rgba(255,255,255,0.18)", zIndex: 101, elevation: 101 },
   fitPanel: { position: "absolute", zIndex: 4, elevation: 4, left: 12, right: 12, top: 44, padding: 14, borderRadius: 18, backgroundColor: "rgba(7,15,27,0.96)", borderWidth: 1, borderColor: "rgba(255,255,255,0.18)" },
   subtitleMenuOverlay: { ...StyleSheet.absoluteFillObject, zIndex: 8, elevation: 8, justifyContent: "center" },
@@ -2777,10 +2829,10 @@ const styles = StyleSheet.create({
   topActionTextActive: { color: colors.background },
   overlayBottom: { paddingHorizontal: 8, direction: "ltr" },
   progressHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 2, direction: "ltr" },
-  progressTitle: { color: "rgba(255,255,255,0.72)", fontSize: 10, fontWeight: "800", letterSpacing: 0.2 },
-  progressTimeBadge: { minWidth: 58, height: 22, paddingHorizontal: 7, borderRadius: 8, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 4, backgroundColor: "rgba(5,13,25,0.84)", borderWidth: 1, borderColor: "rgba(255,255,255,0.14)" },
-  progressTimeCurrent: { color: colors.cyan, fontSize: 10, fontWeight: "900", fontVariant: ["tabular-nums"] },
-  progressTimeTotal: { color: colors.text, fontSize: 10, fontWeight: "800", fontVariant: ["tabular-nums"] },
+  progressTitle: { color: "rgba(255,255,255,0.86)", fontSize: 10, fontWeight: "800", letterSpacing: 0.2, textShadowColor: "rgba(0,0,0,0.92)", textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 4 },
+  progressTimeBadge: { minWidth: 52, height: 22, paddingHorizontal: 4, borderRadius: 0, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 3, backgroundColor: "transparent", borderWidth: 0 },
+  progressTimeCurrent: { color: colors.cyan, fontSize: 11, fontWeight: "900", fontVariant: ["tabular-nums"], textShadowColor: "rgba(0,0,0,0.95)", textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 5 },
+  progressTimeTotal: { color: colors.text, fontSize: 11, fontWeight: "800", fontVariant: ["tabular-nums"], textShadowColor: "rgba(0,0,0,0.95)", textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 5 },
   progressWrap: { flexDirection: "row-reverse", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 2, direction: "ltr" },
   memoryCapsulesRow: { minHeight: 32, alignItems: "center", gap: 6, paddingHorizontal: 1, marginTop: 4 },
   memoryCapsuleAdd: { minHeight: 26, paddingHorizontal: 9, borderRadius: 13, flexDirection: "row-reverse", alignItems: "center", gap: 4, backgroundColor: "rgba(72,207,255,0.12)", borderWidth: 1, borderColor: "rgba(72,207,255,0.38)" },
@@ -2788,7 +2840,7 @@ const styles = StyleSheet.create({
   memoryCapsule: { minHeight: 26, maxWidth: 150, paddingHorizontal: 9, borderRadius: 13, flexDirection: "row-reverse", alignItems: "center", gap: 4, backgroundColor: "rgba(8,17,31,0.86)", borderWidth: 1, borderColor: "rgba(255,255,255,0.16)" },
   memoryCapsuleText: { color: colors.text, fontSize: 10, fontWeight: "800" },
   progressTouchArea: { width: "100%", height: 34, justifyContent: "center", paddingHorizontal: 0, direction: "ltr" },
-  time: { color: "rgba(255,255,255,0.62)", fontSize: 9, fontWeight: "700", fontVariant: ["tabular-nums"] },
+  time: { color: "rgba(255,255,255,0.82)", fontSize: 9, fontWeight: "700", fontVariant: ["tabular-nums"], textShadowColor: "rgba(0,0,0,0.92)", textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 4 },
   progressTrack: { height: 4, borderRadius: 2, position: "relative", justifyContent: "center", direction: "ltr" },
   progressThick: { height: 8, borderRadius: 4 },
   progressGlow: { height: 6, borderRadius: 3, shadowColor: colors.cyan, shadowOpacity: 1, shadowRadius: 10, shadowOffset: { width: 0, height: 0 }, elevation: 8 },
@@ -2982,6 +3034,8 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   hdEnhanceBadgeText: { color: "#06101A", fontSize: 10, fontWeight: "900" },
+  uhdQualityBadge: { backgroundColor: "rgba(5, 13, 25, 0.86)", borderWidth: 1, borderColor: "rgba(125, 249, 255, 0.55)" },
+  uhdQualityBadgeText: { color: "#7DF9FF" },
   persistentRotate: {
     position: "absolute",
     top: 18,

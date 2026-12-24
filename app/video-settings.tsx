@@ -54,6 +54,7 @@ const TOOLBAR_POSITIONS = [
 ] as const;
 
 const PROGRESS_POSITIONS = [
+  { value: "top", label: "في الأعلى" },
   { value: "center", label: "في الوسط" },
   { value: "bottom", label: "في الأسفل" },
 ] as const;

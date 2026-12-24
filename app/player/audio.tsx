@@ -16,7 +16,7 @@ import {
   Platform,
   Linking,
 } from "react-native";
-import { useRouter, useLocalSearchParams } from "expo-router";
+import { useFocusEffect, useRouter, useLocalSearchParams } from "expo-router";
 import MaterialIcons from "@expo/vector-icons/MaterialIcons";
 import { LinearGradient } from "expo-linear-gradient";
 import { useRef, useState, useEffect, useMemo, useCallback } from "react";
@@ -33,7 +33,8 @@ import { usePlayer } from "@/lib/player-context";
 import { useLibrary } from "@/lib/library-context";
 import { resolveAudioThumbnail, saveCustomAudioArtwork } from "@/lib/audio-artwork";
 import { resolveAudioProgressSeek } from "@/lib/audio-progress";
-import { applyAbsoluteAudioBoost, getSystemMusicVolume, setSystemMusicVolume } from "@/lib/native-audio-controls";
+import { applyAbsoluteAudioBoost, applyNativeAudioEffects, getSystemMusicVolume, setActiveMediaAudioSessionId, setSystemMusicVolume } from "@/lib/native-audio-controls";
+import { loadEqualizerSettings } from "@/lib/equalizer-storage";
 import { resolveLocalVolume } from "@/lib/video-gesture";
 import { activeLyricIndex, loadChromaShape, parseSyncedLyrics, saveChromaShape, type ChromaShape } from "@/lib/audio-visualizer";
 import { getLyricsSourceLabel, loadTrackLyrics, parsePlainLyricsLines, type LyricsSourceKind } from "@/lib/lyrics-loader";
@@ -133,6 +134,25 @@ export default function AudioPlayerScreen() {
   const discLyricsScrollRef = useRef<ScrollView>(null);
   const modalLyricsScrollRef = useRef<ScrollView>(null);
 
+  const syncAudioEqualizer = useCallback(() => {
+    if (Platform.OS !== "android") return;
+    setActiveMediaAudioSessionId(undefined);
+    void loadEqualizerSettings().then((eq) => {
+      void applyNativeAudioEffects(eq);
+    });
+  }, []);
+  useFocusEffect(
+    useCallback(() => {
+      syncAudioEqualizer();
+    }, [syncAudioEqualizer]),
+  );
+  useEffect(() => {
+    if (!currentItem?.id) return;
+    syncAudioEqualizer();
+    if (!isPlaying) return;
+    const timer = setTimeout(() => syncAudioEqualizer(), 350);
+    return () => clearTimeout(timer);
+  }, [currentItem?.id, isPlaying, syncAudioEqualizer]);
   useEffect(() => {
     let active = true;
     if (!currentItem) {

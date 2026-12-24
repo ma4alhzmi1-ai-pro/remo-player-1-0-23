@@ -34,7 +34,9 @@ export function classifyResolutionLabel(width: number, height: number): { label:
   if (shortestSide <= 540) return { label: "480p", shortestSide, isLowRes: false };
   if (shortestSide <= 760) return { label: "720p HD", shortestSide, isLowRes: false };
   if (shortestSide <= 1150) return { label: "1080p FHD", shortestSide, isLowRes: false };
-  return { label: "4K UHD", shortestSide, isLowRes: false };
+  if (shortestSide <= 1600) return { label: "2K QHD", shortestSide, isLowRes: false };
+  if (shortestSide <= 2400) return { label: "4K UHD", shortestSide, isLowRes: false };
+  return { label: "8K UHD", shortestSide, isLowRes: false };
 }
 
 export function analyzeVideoResolutionQuality(

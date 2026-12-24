@@ -1,6 +1,6 @@
 import MaterialIcons from "@expo/vector-icons/MaterialIcons";
 import { useRouter } from "expo-router";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { PanResponder, Platform, Pressable, ScrollView, StyleSheet, Switch, Text, View } from "react-native";
 
 import { colors } from "@/components/remo-ui";
@@ -8,7 +8,7 @@ import { ScreenContainer } from "@/components/screen-container";
 import { EQUALIZER_FREQUENCIES, EQUALIZER_PRESETS, clampEqualizerBand, isEqualizerPresetId, normalizeEqualizerBands, presetBands, type EqualizerPresetId } from "@/lib/equalizer-settings";
 import { loadEqualizerSettings, saveEqualizerSettings, type RoomEffect, type StoredEqualizer } from "@/lib/equalizer-storage";
 import { openBluetoothAudioSettings, openNativeEqualizer } from "@/lib/native-equalizer";
-import { applyNativeAudioEffects, getSystemMusicVolume, setSystemMusicVolume, setVolumeBoost } from "@/lib/native-audio-controls";
+import { applyNativeAudioEffects, getActiveMediaAudioSessionId, getSystemMusicVolume, setSystemMusicVolume, setVolumeBoost } from "@/lib/native-audio-controls";
 
 
 const roomOptions: { id: RoomEffect; label: string }[] = [
@@ -31,6 +31,7 @@ export default function EqualizerScreen() {
   const [bluetoothStatus, setBluetoothStatus] = useState<"idle" | "settings" | "pairing" | "unsupported">("idle");
   const [isHydrated, setIsHydrated] = useState(false);
   const [currentBoostLevel, setCurrentBoostLevel] = useState(1.0);
+  const [effectsApplied, setEffectsApplied] = useState<boolean | null>(null);
 
   useEffect(() => {
     void getSystemMusicVolume().then((val) => {
@@ -40,8 +41,9 @@ export default function EqualizerScreen() {
 
   const applyBoosterLevel = (level: number) => {
     setCurrentBoostLevel(level);
+    const activeSid = getActiveMediaAudioSessionId();
     void setSystemMusicVolume(level, true);
-    void setVolumeBoost(Math.max(0, level - 1.0));
+    void setVolumeBoost(Math.max(0, level - 1.0), activeSid);
   };
 
 
@@ -61,7 +63,7 @@ export default function EqualizerScreen() {
     if (!isHydrated) return;
     const value: StoredEqualizer = { enabled, preset, bands: normalizeEqualizerBands(bands), room, bass, virtualizer, superSound };
     void saveEqualizerSettings(value);
-    const timeout = setTimeout(() => { void applyNativeAudioEffects(value); }, 140);
+    const timeout = setTimeout(() => { void applyNativeAudioEffects(value, getActiveMediaAudioSessionId()).then((ok) => setEffectsApplied(ok)); }, 80);
     return () => clearTimeout(timeout);
   }, [bands, bass, enabled, isHydrated, preset, room, superSound, virtualizer]);
 
@@ -100,8 +102,10 @@ export default function EqualizerScreen() {
     if (nativeStatus === "panel") return "تم فتح معادل Android. عدّل النطاقات هناك لتطبيق التأثير الفعلي على الصوت.";
     if (nativeStatus === "fallback") return "فُتحت إعدادات الصوت لأن جهازك لا يوفّر لوحة معادل مستقلة.";
     if (nativeStatus === "unsupported") return "لم يوفّر جهازك لوحة مؤثرات صوتية. استخدم معادل سماعتك أو معادل Android عند توفره.";
-    return "يُطبَّق المنحنى المحفوظ على موسيقى REMO PLAYER عندما يكون مسار صوتي نشطاً ويدعم الجهاز مؤثرات Android.";
-  }, [nativeStatus]);
+    if (effectsApplied === true) return "✅ المعالج الصوتي (Equalizer / Bass / Booster) نشط ويُطبَّق فعلياً الآن على الصوت المشغّل.";
+    if (effectsApplied === false) return "شغّل مقطع فيديو أو موسيقى أولاً ليتم ربط المعالج الصوتي الفعلي بمخرج الصوت.";
+    return "يُطبَّق المنحنى المحفوظ فعلياً على مشغّل الفيديو والموسيقى في REMO PLAYER عندما يكون الصوت نشطاً.";
+  }, [effectsApplied, nativeStatus]);
   const bluetoothMessage = useMemo(() => {
     if (bluetoothStatus === "settings" || bluetoothStatus === "pairing") return "أكمل الاقتران أو اختر السماعة أو مكبر الصوت من إعدادات Bluetooth، ثم سيستخدم REMO PLAYER مخرج الصوت المتصل.";
     if (bluetoothStatus === "unsupported") return "لا يستطيع هذا الجهاز فتح إعدادات Bluetooth من داخل التطبيق. افتحها من شريط النظام ثم شغّل وسائطك.";
@@ -190,18 +194,102 @@ export default function EqualizerScreen() {
 }
 
 function FrequencyBand({ value, frequency, onChange, disabled }: { value: number; frequency: number; onChange: (value: number) => void; disabled: boolean }) {
-  const height = 230;
-  const percent = ((value + 12) / 24) * 100;
-  const applyY = useCallback((y: number) => { if (!disabled) onChange(12 - (y / height) * 24); }, [disabled, onChange]);
-  const responder = useMemo(() => PanResponder.create({ onStartShouldSetPanResponder: () => !disabled, onMoveShouldSetPanResponder: () => !disabled, onPanResponderGrant: (event) => applyY(event.nativeEvent.locationY), onPanResponderMove: (event) => applyY(event.nativeEvent.locationY) }), [applyY, disabled]);
-  return <View style={styles.bandWrap}><Text style={styles.dbLabel}>{value >= 0 ? `${value}dB` : `${value}dB`}</Text><View {...responder.panHandlers} style={styles.bandHit}><View style={styles.bandRail}><View style={[styles.bandFill, { height: `${percent}%` }]} /><View style={[styles.bandThumb, { bottom: `${Math.max(0, Math.min(100, percent))}%` }]} /></View></View><Text style={styles.frequency}>{frequency >= 1000 ? `${frequency / 1000}kHz` : `${frequency}Hz`}</Text></View>;
+  const [railHeight, setRailHeight] = useState(230);
+  const railHeightRef = useRef(230);
+  const startValueRef = useRef(value);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+  railHeightRef.current = railHeight;
+  const percent = Math.max(0, Math.min(100, ((value + 12) / 24) * 100));
+  const responder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => !disabled,
+        onMoveShouldSetPanResponder: () => !disabled,
+        onPanResponderTerminationRequest: () => false,
+        onPanResponderGrant: (event) => {
+          const h = Math.max(80, railHeightRef.current);
+          const localY = Math.max(0, Math.min(h, event.nativeEvent.locationY));
+          const next = Math.round((12 - (localY / h) * 24) * 2) / 2;
+          startValueRef.current = next;
+          onChangeRef.current(next);
+        },
+        onPanResponderMove: (_event, g) => {
+          if (disabled) return;
+          const h = Math.max(80, railHeightRef.current);
+          const deltaDb = -(g.dy / h) * 24;
+          const next = Math.max(-12, Math.min(12, Math.round((startValueRef.current + deltaDb) * 2) / 2));
+          onChangeRef.current(next);
+        },
+      }),
+    [disabled],
+  );
+  return (
+    <View style={styles.bandWrap}>
+      <Text style={styles.dbLabel}>{value > 0 ? `+${value}dB` : `${value}dB`}</Text>
+      <View
+        {...responder.panHandlers}
+        onLayout={(e) => {
+          const h = e.nativeEvent.layout.height;
+          if (h > 40) setRailHeight(h);
+        }}
+        style={styles.bandHit}
+      >
+        <View pointerEvents="none" style={styles.bandRail}>
+          <View style={[styles.bandFill, { height: `${percent}%` }]} />
+          <View style={[styles.bandThumb, { bottom: `${percent}%` }]} />
+        </View>
+      </View>
+      <Text style={styles.frequency}>{frequency >= 1000 ? `${frequency / 1000}kHz` : `${frequency}Hz`}</Text>
+    </View>
+  );
 }
 
 function RangeControl({ value, onChange, disabled }: { value: number; onChange: (value: number) => void; disabled: boolean }) {
-  const width = 290;
-  const responder = useMemo(() => PanResponder.create({ onStartShouldSetPanResponder: () => !disabled, onMoveShouldSetPanResponder: () => !disabled, onPanResponderGrant: (event) => onChange(Math.round((event.nativeEvent.locationX / width) * 100)), onPanResponderMove: (event) => onChange(Math.round((event.nativeEvent.locationX / width) * 100)) }), [disabled, onChange]);
+  const [railWidth, setRailWidth] = useState(290);
+  const railWidthRef = useRef(290);
+  const startValRef = useRef(value);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+  railWidthRef.current = railWidth;
+  const responder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => !disabled,
+        onMoveShouldSetPanResponder: () => !disabled,
+        onPanResponderTerminationRequest: () => false,
+        onPanResponderGrant: (event) => {
+          const w = Math.max(80, railWidthRef.current);
+          const pct = Math.max(0, Math.min(100, Math.round((event.nativeEvent.locationX / w) * 100)));
+          startValRef.current = pct;
+          onChangeRef.current(pct);
+        },
+        onPanResponderMove: (_event, g) => {
+          if (disabled) return;
+          const w = Math.max(80, railWidthRef.current);
+          const pct = Math.max(0, Math.min(100, Math.round(startValRef.current + (g.dx / w) * 100)));
+          onChangeRef.current(pct);
+        },
+      }),
+    [disabled],
+  );
   const safeValue = Math.max(0, Math.min(100, value));
-  return <View {...responder.panHandlers} style={styles.rangeHit}><View style={styles.rangeRail}><View style={[styles.rangeFill, { width: `${safeValue}%` }]} /><View style={[styles.rangeThumb, { left: `${safeValue}%` }]} /></View><Text style={styles.rangeValue}>{safeValue}%</Text></View>;
+  return (
+    <View
+      {...responder.panHandlers}
+      onLayout={(e) => {
+        const w = e.nativeEvent.layout.width;
+        if (w > 40) setRailWidth(w);
+      }}
+      style={styles.rangeHit}
+    >
+      <View pointerEvents="none" style={styles.rangeRail}>
+        <View style={[styles.rangeFill, { width: `${safeValue}%` }]} />
+        <View style={[styles.rangeThumb, { left: `${safeValue}%` }]} />
+      </View>
+      <Text style={styles.rangeValue}>{safeValue}%</Text>
+    </View>
+  );
 }
 
 const styles = StyleSheet.create({

@@ -38,7 +38,10 @@ type PlayerContextValue = {
   videoPlayer: VideoPlayer;
   videoBackgroundUri: string | null;
   miniPlayerVisible: boolean;
+  miniPlayerHidden: boolean;
   showMiniPlayer: () => void;
+  hideMiniPlayer: () => void;
+  restoreMiniPlayer: () => void;
   dismissMiniPlayer: () => void;
 };
 
@@ -75,6 +78,7 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
   const [playbackQueue, setPlaybackQueue] = useState<MediaItem[]>([]);
   const [videoBackgroundUri, setVideoBackgroundUri] = useState<string | null>(null);
   const [miniPlayerVisible, setMiniPlayerVisible] = useState(false);
+  const [miniPlayerHidden, setMiniPlayerHidden] = useState(false);
   const videoPlayer = useVideoPlayer(null, (player) => {
     // يجب تجهيز مشغل الفيديو لجلسة الخلفية منذ إنشائه؛ تفعيله بعد قفل الشاشة
     // قد يكون متأخراً على بعض إصدارات Android فيتوقف التشغيل فجأة.
@@ -371,10 +375,18 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
       videoPlayer.staysActiveInBackground = true;
       videoPlayer.showNowPlayingNotification = true;
     }
+    setMiniPlayerHidden(false);
     setMiniPlayerVisible(true);
   }, [videoPlayer]);
+  const hideMiniPlayer = useCallback(() => {
+    setMiniPlayerHidden(true);
+  }, []);
+  const restoreMiniPlayer = useCallback(() => {
+    setMiniPlayerHidden(false);
+  }, []);
   const dismissMiniPlayer = useCallback(() => {
     setMiniPlayerVisible(false);
+    setMiniPlayerHidden(false);
     if (currentItemRef.current?.mediaType === "video") {
       releaseVideoPlayer();
     } else {
@@ -424,9 +436,12 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     videoPlayer,
     videoBackgroundUri,
     miniPlayerVisible,
+    miniPlayerHidden,
     showMiniPlayer,
+    hideMiniPlayer,
+    restoreMiniPlayer,
     dismissMiniPlayer,
-  }), [currentItem, playbackQueue, isPlaying, currentTime, duration, speed, repeatMode, shuffle, videoPlayer, videoBackgroundUri, miniPlayerVisible, showMiniPlayer, dismissMiniPlayer, playItem, togglePlayback, seekTo, skipBy, playNext, playPrevious, setSpeed, toggleRepeat, toggleShuffle, stop, dismissMediaSession]);
+  }), [currentItem, playbackQueue, isPlaying, currentTime, duration, speed, repeatMode, shuffle, videoPlayer, videoBackgroundUri, miniPlayerVisible, miniPlayerHidden, showMiniPlayer, hideMiniPlayer, restoreMiniPlayer, dismissMiniPlayer, playItem, togglePlayback, seekTo, skipBy, playNext, playPrevious, setSpeed, toggleRepeat, toggleShuffle, stop, dismissMediaSession]);
 
   return <PlayerContext.Provider value={value}>{children}</PlayerContext.Provider>;
 }

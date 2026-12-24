@@ -1,13 +1,14 @@
 import MaterialIcons from "@expo/vector-icons/MaterialIcons";
 import { useRouter } from "expo-router";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { useFocusEffect } from "@react-navigation/native";
-import { Alert, Image, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Image, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { DuplicateCleanerModal } from "@/components/duplicate-cleaner-modal";
 import { NetworkStreamModal } from "@/components/network-stream-modal";
 import { Artwork, colors, EmptyState, formatDuration, MediaRow } from "@/components/remo-ui";
 import { ScreenContainer } from "@/components/screen-container";
-import { checkGithubForUpdate, currentAppVersion, openOfficialUpdate } from "@/lib/github-update-checker";
+import { UpdateBanner } from "@/components/update-banner";
+import { currentAppVersion } from "@/lib/github-update-checker";
 import { useLibrary } from "@/lib/library-context";
 import { usePlayer } from "@/lib/player-context";
 
@@ -15,7 +16,6 @@ export default function HomeScreen() {
   const router = useRouter();
   const { items, playlists, secureItemIds, isReady, importFiles, isRefreshing, refreshDeviceLibrary } = useLibrary();
   const { currentItem, playItem, isPlaying } = usePlayer();
-  const updateCheckStarted = useRef(false);
   const [streamModalOpen, setStreamModalOpen] = useState(false);
   const [cleanerModalOpen, setCleanerModalOpen] = useState(false);
 
@@ -34,17 +34,7 @@ export default function HomeScreen() {
     router.push(item.mediaType === "video" ? ("/player/video" as never) : ("/player/audio" as never));
   };
 
-  useEffect(() => {
-    if (updateCheckStarted.current) return;
-    updateCheckStarted.current = true;
-    void checkGithubForUpdate().then((result) => {
-      if (result.status !== "available") return;
-      Alert.alert(`يتوفر REMO PLAYER ${result.release.version}`, result.release.notes, [
-        { text: "لاحقاً", style: "cancel" },
-        { text: "فتح صفحة الإصدار", onPress: () => { void openOfficialUpdate(result.release.releaseUrl); } },
-      ]);
-    });
-  }, []);
+
 
   return (
     <ScreenContainer className="px-0" safeAreaClassName="bg-background">
@@ -54,6 +44,7 @@ export default function HomeScreen() {
           onOpenCleaner={() => setCleanerModalOpen(true)}
         />
 
+        <UpdateBanner />
         {/* Hero / Active Playback Banner */}
         <Pressable
           onPress={() => {

@@ -6,6 +6,7 @@ import { nextQuickFrameAspect } from "../lib/video-display-settings";
 describe("video settings normalization and helpers", () => {
   it("defaults progressPosition to bottom and normalizes center or bottom", () => {
     expect(DEFAULT_VIDEO_SETTINGS.progressPosition).toBe("bottom");
+    expect(normalizeVideoSettings({ progressPosition: "top" }).progressPosition).toBe("top");
     expect(normalizeVideoSettings({ progressPosition: "center" }).progressPosition).toBe("center");
     expect(normalizeVideoSettings({ progressPosition: "invalid" as any }).progressPosition).toBe("bottom");
   });
